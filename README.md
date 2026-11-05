@@ -26,6 +26,7 @@ This API is dependent on the following external libraries:
 - `-DRNS_PERSIST_PATHS=0` Used to disable persistence of RNS paths in file system (enabled by default)
 - `-DRNS_PERSIST_KNOWN_DESTINATIONS=0` Used to disable persistence of RNS known destinations in file system (enabled by default)
 - `-DRNS_PERSIST_HASHLIST=0` Used to disable persistence of RNS packet hashlist in file system (enabled by default)
+- `-DRNS_RESOURCE_MAX_TRANSFER_SIZE=<bytes>` Used to lower the largest transfer size accepted from a resource advertisement, for builds with little memory (defaults to one whole segment, the most any sender produces). Lowering it refuses real resources above the limit.
 - `-DRNS_USE_PROVISIONING` Used to enable the Provisioning subsystem (auto-started from `Reticulum::start()`). Disk persistence within the subsystem is additionally gated on `-DRNS_USE_FS`. Without this flag, none of the provisioning code is linked into the final binary &mdash; see the [Provisioning](#provisioning) section below.
 
 ## Memory Management Build Options
