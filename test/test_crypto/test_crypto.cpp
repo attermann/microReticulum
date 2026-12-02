@@ -52,6 +52,12 @@ void testPKCS7() {
 		RNS::Bytes bytes(str, len);
 		bytes = RNS::Cryptography::PKCS7::pad(bytes);
 		TEST_ASSERT_EQUAL_size_t(RNS::Cryptography::PKCS7::BLOCKSIZE, bytes.size());
+		// standard PKCS7: every padding byte carries the pad length,
+		// matching the Python reference PKCS7.pad (bytes([n]) * n)
+		const uint8_t padlen = RNS::Cryptography::PKCS7::BLOCKSIZE - len;
+		for (size_t i = len; i < bytes.size(); i++) {
+			TEST_ASSERT_EQUAL_UINT8(padlen, bytes.data()[i]);
+		}
 
 		bytes = RNS::Cryptography::PKCS7::unpad(bytes);
 		TEST_ASSERT_EQUAL_size_t(len, bytes.size());
@@ -70,12 +76,16 @@ void testPKCS7() {
 		TEST_ASSERT_EQUAL_INT(0, memcmp(bytes.data(), str, len));
 	}
 
-	// test buffer of blocksize
+	// test buffer of blocksize: a full padding block is appended
 	{
 		size_t len = RNS::Cryptography::PKCS7::BLOCKSIZE;
 		RNS::Bytes bytes(str, len);
 		bytes = RNS::Cryptography::PKCS7::pad(bytes);
 		TEST_ASSERT_EQUAL_size_t(RNS::Cryptography::PKCS7::BLOCKSIZE * 2, bytes.size());
+		// block-aligned input pads with a full block of the blocksize value
+		for (size_t i = len; i < bytes.size(); i++) {
+			TEST_ASSERT_EQUAL_UINT8(RNS::Cryptography::PKCS7::BLOCKSIZE, bytes.data()[i]);
+		}
 
 		bytes = RNS::Cryptography::PKCS7::unpad(bytes);
 		TEST_ASSERT_EQUAL_size_t(len, bytes.size());

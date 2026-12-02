@@ -9,3 +9,5 @@ transport_identity
 path_store*
 release/work
 .venv-release
+build*/
+.pio/
