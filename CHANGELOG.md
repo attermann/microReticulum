@@ -2,6 +2,10 @@
 
 ## Added
 
+### Resource
+
+* Added a limit on the transfer size accepted from a resource advertisement. `Resource::accept()` sized its parts list and hashmap from the advertised size before checking it; it now rejects an advertisement claiming an empty transfer, or more than one segment can hold (`Type::Resource::MAX_TRANSFER_SIZE`), before allocating anything. The `RNS_RESOURCE_MAX_TRANSFER_SIZE` build option lowers the limit.
+
 ### Transport
 
 * Added an optional packet-carrying `AnnounceHandler::received_announce(destination_hash, announced_identity, app_data, packet)` overload, giving handlers the receiving interface, hop count and signal quality of the announce. Its default forwards to the existing three-argument callback, so existing handlers are unchanged.
