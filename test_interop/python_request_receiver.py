@@ -6,8 +6,12 @@ Registers an echo handler on path "/echo" that returns the request bytes
 verbatim. The C++ side initiates a Link, sends a 200-byte request, and
 expects the same 200 bytes back as the response.
 
+Also registers a handler on path "/list" that returns a short list, a
+response that is not `bin`. The C++ side requests it after the echo and
+expects the list back as raw msgpack.
+
 Exit codes:
-  0 — handler was invoked with the expected payload and echoed back
+  0 — both handlers were invoked, the echo with the expected payload
   1 — payload mismatch on inbound request
   2 — timeout
   3 — setup error
@@ -28,10 +32,13 @@ except ImportError as e:
 APP_NAME = "microreticulum_interop"
 ASPECT   = "request"
 EXPECTED_PAYLOAD = bytes(i & 0xff for i in range(200))
+# Mirrored in request_interop_sender as its msgpack encoding.
+LIST_RESPONSE    = [b"one", 2, None]
 
 state = {
     "request_seen":  False,
     "request_ok":    False,
+    "list_seen":     False,
     "link_closed":   False,
 }
 
@@ -45,6 +52,12 @@ def echo_handler(path, data, request_id, link_id, remote_identity, requested_at)
     # Echo the bytes back regardless — easier to debug a mismatch on the
     # client side if both ends see the wrong content.
     return data
+
+
+def list_handler(path, data, request_id, link_id, remote_identity, requested_at):
+    print(f"[python] handler called: path={path!r}", flush=True)
+    state["list_seen"] = True
+    return LIST_RESPONSE
 
 
 def on_link_established(link):
@@ -108,6 +121,8 @@ def main():
     destination.set_proof_strategy(RNS.Destination.PROVE_ALL)
     destination.register_request_handler("/echo", echo_handler,
                                          allow=RNS.Destination.ALLOW_ALL)
+    destination.register_request_handler("/list", list_handler,
+                                         allow=RNS.Destination.ALLOW_ALL)
 
     print(f"[python] destination hash: {destination.hash.hex()}", flush=True)
     destination.announce()
@@ -121,7 +136,12 @@ def main():
             last_announce = time.time()
             print("[python] re-announced", flush=True)
 
-        if state["request_seen"]:
+        if state["request_seen"] and not state["request_ok"]:
+            print("[python] FAILURE — payload mismatch on inbound",
+                  flush=True)
+            sys.exit(1)
+
+        if state["request_seen"] and state["list_seen"]:
             if state["request_ok"]:
                 # Give the response a moment to land on the wire before
                 # exiting (the handler return value is sent asynchronously
@@ -136,8 +156,8 @@ def main():
 
         time.sleep(0.1)
 
-    print(f"[python] TIMEOUT request_seen={state['request_seen']}",
-          flush=True)
+    print(f"[python] TIMEOUT request_seen={state['request_seen']} "
+          f"list_seen={state['list_seen']}", flush=True)
     sys.exit(2)
 
 
