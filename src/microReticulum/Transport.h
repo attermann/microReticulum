@@ -672,8 +672,16 @@ namespace RNS {
 			Interface _attached_interface{Type::NONE};
 			Bytes _tag;
 		};
+		struct PendingPR {
+			Interface _on_interface{Type::NONE};
+			Bytes _tag;
+			bool _recursive = false;
+			double _queued_at = 0;
+		};
 		static std::vector<StampJob> _stamp_jobs;
 		static std::map<Bytes, PendingAnnounce> _pending_announces;
+		static std::map<Bytes, PendingPR> _pending_prs;
+		static std::map<Bytes, Bytes> _pr_stamp_cache;
 		static double _stamp_destination_value;
 		static double _stamp_pr_value;
 		static double _stamp_lr_cost;

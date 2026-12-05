@@ -142,8 +142,13 @@ using namespace RNS::Persistence;
 // Maximum number of concurrently queued proof-of-work stamp jobs
 static const size_t STAMP_JOBS_MAX = 16;
 
+// Maximum number of cached path request stamps
+static const size_t PR_STAMP_CACHE_MAX = 64;
+
 /*static*/ std::vector<Transport::StampJob> Transport::_stamp_jobs;
 /*static*/ std::map<Bytes, Transport::PendingAnnounce> Transport::_pending_announces;
+/*static*/ std::map<Bytes, Transport::PendingPR> Transport::_pending_prs;
+/*static*/ std::map<Bytes, Bytes> Transport::_pr_stamp_cache;
 /*static*/ double Transport::_stamp_destination_value = Type::Transport::DESTINATION_VALUE;
 /*static*/ double Transport::_stamp_pr_value = Type::Transport::PR_VALUE;
 /*static*/ double Transport::_stamp_lr_cost = Type::Transport::LR_COST;
@@ -537,6 +542,17 @@ DestinationEntry empty_destination_entry;
 					std::function<bool()> should_stop = [deadline]() { return OS::ltime() > deadline; };
 					for (auto iter = _stamp_jobs.begin(); iter != _stamp_jobs.end(); ) {
 						StampJob& job = *iter;
+
+						// Cull jobs that exceeded their generation timeout
+						if (job._timeout > 0 && OS::time() > job._timeout) {
+							if (job._type == StampJobType::PATH_REQUEST) {
+								WARNINGF("Path request stamp generation timed out for %s", job._destination_hash.toHex().c_str());
+								_pending_prs.erase(job._material);
+							}
+							iter = _stamp_jobs.erase(iter);
+							continue;
+						}
+
 						bool found = false;
 						if (job._key_mode) {
 							found = Cryptography::Stamps::mine_stamped_key(job._material, job._cost, should_stop, job._prv, job._pub, job._value, job._rounds);
@@ -1135,6 +1151,23 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		}
 		if (pend_iter != _pending_announces.end()) {
 			_pending_announces.erase(pend_iter);
+		}
+	}
+
+	// Cache completed path request stamps and re-dispatch the
+	// deferred path requests
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::PATH_REQUEST) continue;
+		_pr_stamp_cache[job._material] = job._stamp;
+		while (_pr_stamp_cache.size() > PR_STAMP_CACHE_MAX) {
+			_pr_stamp_cache.erase(_pr_stamp_cache.begin());
+		}
+		auto pend_iter = _pending_prs.find(job._material);
+		if (pend_iter != _pending_prs.end()) {
+			PendingPR pending = (*pend_iter).second;
+			_pending_prs.erase(pend_iter);
+			DEBUGF("Dispatching path request for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+			request_path(job._destination_hash, pending._on_interface, pending._tag, pending._recursive);
 		}
 	}
 
@@ -3868,12 +3901,46 @@ will announce it.
 		request_tag = tag;
 	}
 
-	Bytes path_request_data;
-	if (Reticulum::transport_enabled()) {
-		path_request_data = destination_hash + _identity.hash() + request_tag;
-	}
-	else {
-		path_request_data = destination_hash + request_tag;
+	// From version 1.6.0, path requests always carry transport ID
+	Bytes path_request_data = destination_hash + _identity.hash() + request_tag;
+
+	// If a stamped extension is ready, include it. Otherwise, queue
+	// for background stamp generation and re-dispatch once ready.
+	if (Type::Transport::STAMP_PRS) {
+		Bytes material = destination_hash + request_tag;
+		auto cached = _pr_stamp_cache.find(material);
+		if (cached == _pr_stamp_cache.end()) {
+			if (_pending_prs.find(material) != _pending_prs.end()) {
+				TRACEF("Path request stamp generation already queued for %s", destination_hash.toHex().c_str());
+				return;
+			}
+			if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+				WARNINGF("Stamp job queue full, dropping path request for %s", destination_hash.toHex().c_str());
+				return;
+			}
+			StampJob job;
+			job._type = StampJobType::PATH_REQUEST;
+			job._destination_hash = destination_hash;
+			job._material = material;
+			job._cost = stamp_pr_value();
+			job._size = Type::Identity::STAMPLENGTH;
+			job._timeout = OS::time() + Type::Transport::PR_STAMP_TIMEOUT;
+			_stamp_jobs.push_back(job);
+
+			PendingPR pending;
+			pending._on_interface = on_interface;
+			pending._tag = request_tag;
+			pending._recursive = recursive;
+			pending._queued_at = OS::time();
+			_pending_prs[material] = pending;
+			_path_requests[destination_hash] = OS::time();
+			DEBUGF("Queued stamp generation for path request to %s", destination_hash.toHex().c_str());
+			return;
+		}
+		uint8_t ext_header[2] = {Type::Identity::EXTPAYLOADMARKER, 0x00};
+		Bytes ext_payload;
+		ext_payload << Bytes(ext_header, 2) << (*cached).second;
+		path_request_data << ext_payload;
 	}
 
 	Destination path_request_dst({Type::NONE}, Type::Destination::OUT, Type::Destination::PLAIN, Type::Transport::APP_NAME, "path.request");
@@ -4402,6 +4469,33 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
 				//TRACEF("Transport::path_request_handler: tag_bytes: %s", tag_bytes.toHex().c_str());
 				if (tag_bytes.size() > Type::Identity::TRUNCATED_HASHLENGTH/8) {
 					tag_bytes = tag_bytes.left(Type::Identity::TRUNCATED_HASHLENGTH/8);
+				}
+
+				// Stamp verification for the 1.6.0+ stamped format
+				// (dst_hash|tid|tag|ext), where the extension payload is
+				// the marker, flags and a detached stamp
+				bool stamp_ok = false;
+				if (Type::Transport::STAMPS_ENABLED) {
+					if (data.size() == Type::Identity::TRUNCATED_HASHLENGTH/8*3 + 2 + Type::Identity::STAMPLENGTH) {
+						Bytes ext_payload = data.right(2 + Type::Identity::STAMPLENGTH);
+						if (ext_payload.data()[0] == Type::Identity::EXTPAYLOADMARKER) {
+							Bytes stamp = ext_payload.mid(2);
+							stamp_ok = Cryptography::Stamps::stamp_valid(stamp, stamp_pr_cost(), destination_hash + tag_bytes);
+							if (!stamp_ok) {
+								DEBUGF("Invalid or insufficient path request stamp for %s", destination_hash.toHex().c_str());
+							}
+						}
+						else {
+							DEBUGF("Unrecognized stamp payload in path request for %s", destination_hash.toHex().c_str());
+						}
+					}
+					else {
+						DEBUGF("Unstamped path request for %s", destination_hash.toHex().c_str());
+					}
+
+					if (!stamp_ok && Type::Transport::STAMPS_ENFORCED) {
+						return;
+					}
 				}
 
 				Bytes unique_tag = destination_hash + tag_bytes;
