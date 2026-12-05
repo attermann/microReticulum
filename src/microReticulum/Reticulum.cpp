@@ -233,20 +233,32 @@ void Reticulum::loop() {
 				jobs();
 			}
 
-			// Perform Interface processing
-			for (auto& interface : Transport::get_interfaces()) {
-				const_cast<Interface&>(interface).loop();
-			}
-
 			// Perform Filesystem processing
 			microStore::FileSystem& filesystem = OS::get_filesystem();
 			if (filesystem) {
 				filesystem.loop();
 			}
-
-			// Perform Transport processing
-			RNS::Transport::loop();
 		}
+
+		// Perform Interface processing on every tick, regardless of the
+		// shared-instance role: an attached client's only connection is its
+		// local client interface, and Python pumps interface reads on
+		// threads rather than on the jobs path. Iterate a snapshot: interface
+			// loop() calls may register new interfaces (e.g. a local shared
+			// instance accepting a client), and _interfaces is a vector that
+			// would reallocate mid-iteration.
+		auto interfaces_snapshot = Transport::get_interfaces();
+		for (auto& interface : interfaces_snapshot) {
+			const_cast<Interface&>(interface).loop();
+		}
+
+		// Stamp jobs on every tick (Python mines on worker threads)
+
+		// Perform Transport processing — unconditionally: Python's
+		// Transport.jobloop runs for clients of a shared instance too (links
+		// and resources need upkeep on the client side); the persistence
+		// functions inside gate on the shared-instance role themselves
+		RNS::Transport::loop();
 
 		// Perform random number gnerator housekeeping
 		RNG.loop();
