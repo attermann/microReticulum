@@ -12,6 +12,9 @@
 #include <chrono>
 
 int main() {
+	// never touch a real Reticulum config dir: the C++ port defaults the
+	// storage path to the process cwd, so pin it to a throwaway root
+	RNS::Reticulum::storagepath("/tmp/volvelle-probe-rns");
 	microStore::Adapters::PosixFileSystem posix_fs;
 	microStore::FileSystem filesystem{posix_fs};
 	RNS::Utilities::OS::register_filesystem(filesystem);
