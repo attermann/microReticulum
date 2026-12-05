@@ -23,9 +23,11 @@
 #include "Cryptography/X25519.h"
 #include "Cryptography/HKDF.h"
 #include "Cryptography/Token.h"
+#include "Cryptography/Stamps.h"
 #include "Cryptography/Random.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string.h>
 
 using namespace RNS;
@@ -59,6 +61,13 @@ using namespace RNS::Utilities;
 /*static*/ Persistence::KnownStore Identity::_known_store;
 #endif
 /*static*/ Persistence::KnownDestinations Identity::_known_destinations(Identity::_known_store);
+
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+/*static*/ Persistence::StampStore Identity::_stamp_store(RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+#else
+/*static*/ Persistence::StampStore Identity::_stamp_store;
+#endif
+/*static*/ Persistence::DestinationStamps Identity::_destination_stamps(Identity::_stamp_store);
 
 Identity::Identity(bool create_keys /*= true*/) : _object(new Object()) {
 	if (create_keys) {
@@ -272,14 +281,64 @@ Can be used to load previously created and saved identities into Reticulum.
 	return {Type::NONE};
 }
 
-/*static*/ void Identity::remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data /*= {Bytes::NONE}*/) {
+/*static*/ void Identity::remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data /*= {Bytes::NONE}*/, double stamp_value /*= 0*/, double lr_cost /*= -1*/) {
 	if (public_key.size() != Type::Identity::KEYSIZE/8) {
 		throw std::invalid_argument("Can't remember " + destination_hash.toHex() + ", the public key size of " + std::to_string(public_key.size()) + " is not valid.");
 	}
-	IdentityEntry entry(OS::time(), packet_hash, public_key, app_data);
+	IdentityEntry entry(OS::time(), packet_hash, public_key, app_data, stamp_value, lr_cost);
 	if (!_known_destinations.put(destination_hash, entry)) {
 		ERRORF("remember: failed to store identity for %s", destination_hash.toHex().c_str());
 	}
+}
+
+/*static*/ double Identity::recall_stamp_value(const Bytes& destination_hash) {
+	TRACE("Identity::recall_stamp_value...");
+	IdentityEntry identity_data;
+	if (_known_destinations.get(destination_hash, identity_data) && identity_data) {
+		return identity_data._stamp_value;
+	}
+	return -1;
+}
+
+/*static*/ bool Identity::store_destination_stamp(const Bytes& destination_hash, const Bytes& stamp, double stamp_value) {
+	TRACE("Identity::store_destination_stamp...");
+	StampEntry entry(stamp, stamp_value, OS::time());
+	if (!_destination_stamps.put(destination_hash, entry)) {
+		ERRORF("store_destination_stamp: failed to persist stamp for %s", destination_hash.toHex().c_str());
+		return false;
+	}
+	return true;
+}
+
+/*static*/ bool Identity::load_destination_stamp(const Bytes& destination_hash, const Bytes& material, double required_value, Bytes& stamp, double& stamp_value) {
+	TRACE("Identity::load_destination_stamp...");
+	StampEntry entry;
+	if (!_destination_stamps.get(destination_hash, entry) || !entry) {
+		return false;
+	}
+
+	if (entry._stamp.size() != Type::Identity::STAMPLENGTH) {
+		DEBUGF("Stored stamp for %s has invalid format. Regenerating on next announce.", destination_hash.toHex().c_str());
+		return false;
+	}
+
+	if (!Cryptography::Stamps::stamp_valid(entry._stamp, required_value, material)) {
+		DEBUGF("Stored stamp for %s has value %f, below required %f. Regenerating on next announce.", destination_hash.toHex().c_str(), entry._stamp_value, required_value);
+		return false;
+	}
+
+	stamp = entry._stamp;
+	stamp_value = entry._stamp_value;
+	return true;
+}
+
+/*static*/ double Identity::recall_link_cost(const Bytes& destination_hash) {
+	TRACE("Identity::recall_link_cost...");
+	IdentityEntry identity_data;
+	if (_known_destinations.get(destination_hash, identity_data) && identity_data) {
+		return identity_data._lr_cost;
+	}
+	return std::nan("");
 }
 
 /*
@@ -309,7 +368,11 @@ Recall identity for a destination hash.
 	if (announce_packet) {
 		TRACEF("Identity::recall: Extracted identity entry from announce packet for destination %s", destination_hash.toHex().c_str());
 		Bytes public_key = announce_packet.data().left(KEYSIZE/8);
-		Bytes app_data = announce_packet.data().mid(KEYSIZE/8 + NAME_HASH_LENGTH/8 + RANDOM_HASH_LENGTH/8 + SIGLENGTH/8);	
+		Bytes app_data = announce_packet.data().mid(KEYSIZE/8 + NAME_HASH_LENGTH/8 + RANDOM_HASH_LENGTH/8 + SIGLENGTH/8);
+		// Strip any stamp extension payload from the app data
+		if (app_data.size() >= Type::Identity::EXTPAYLOADLENGTH && app_data.data()[app_data.size() - Type::Identity::EXTPAYLOADLENGTH] == Type::Identity::EXTPAYLOADMARKER) {
+			app_data = app_data.left(app_data.size() - Type::Identity::EXTPAYLOADLENGTH);
+		}
 
 		Identity identity(false);
 		identity.load_public_key(public_key);
@@ -410,6 +473,51 @@ Recall last heard app_data for a destination hash.
 				app_data.clear();
 			}
 
+			// Stamp verification. Stamps are carried in a trailing
+			// extension payload on the signed announce app_data, so
+			// signed_data above must include it.
+			double required_value = Transport::stamp_destination_cost();
+			bool dst_stamped = false;
+			bool stamp_validated = false;
+			double dst_stamp_value = 0;
+			double dst_lr_cost = -1;
+			if (Type::Transport::STAMPS_ENABLED && app_data && app_data.size() >= Type::Identity::EXTPAYLOADLENGTH) {
+				Bytes ext_payload = app_data.right(Type::Identity::EXTPAYLOADLENGTH);
+				Bytes ext_header = ext_payload.left(Type::Identity::EXTHEADERLENGTH);
+				uint8_t ext_anchor = ext_payload.data()[Type::Identity::EXTPAYLOADLENGTH - 1];
+
+				// The ext_anchor carries the lr_cost integer part, and a
+				// reserved flag in the MSB. The fractional part of the
+				// lr_cost is stored in the immediately preceding byte.
+				bool ext_extended = (ext_anchor & 0x80) != 0;
+				uint8_t ext_lr_cost_i = ext_anchor & 0x7F;
+				uint8_t ext_lr_cost_m = ext_payload.data()[Type::Identity::EXTPAYLOADLENGTH - 2];
+				uint8_t cost_bytes[2] = {ext_lr_cost_i, ext_lr_cost_m};
+				double ext_lr_cost = Cryptography::Stamps::cost_from_bytes(Bytes(cost_bytes, 2));
+				bool known_format = !ext_extended && (ext_lr_cost <= Cryptography::Stamps::STAMP_COST_CAP);
+
+				if (ext_header.data()[0] != Type::Identity::EXTPAYLOADMARKER || !known_format) {
+					dst_stamped = false;
+				}
+				else {
+					dst_stamped = true;
+					Bytes stamp = ext_payload.mid(Type::Identity::EXTHEADERLENGTH, Type::Identity::STAMPLENGTH);
+					Bytes material = destination_hash + public_key + name_hash;
+					stamp_validated = Cryptography::Stamps::stamp_valid(stamp, required_value, material);
+					dst_stamp_value = Cryptography::Stamps::stamp_value(material, stamp);
+					dst_lr_cost = ext_lr_cost;
+
+					if (stamp_validated) {
+						app_data = app_data.left(app_data.size() - Type::Identity::EXTPAYLOADLENGTH);
+					}
+				}
+			}
+
+			if (Type::Transport::STAMPS_ENABLED && Type::Transport::STAMPS_ENFORCED && !stamp_validated) {
+				DEBUGF("Dropping %sannounce for %s", dst_stamped ? "insufficient-value stamp on " : "unstamped ", destination_hash.toHex().c_str());
+				return false;
+			}
+
 			Identity announced_identity(false);
 			announced_identity.load_public_key(public_key);
 
@@ -440,7 +548,7 @@ Recall last heard app_data for a destination hash.
 					else {
 						// DIVERGENCE: To lessen flash wear, only adding known destination if it's not already known
 						// NOTE: A side-effect of this is timestamp will not be updated and record may expire sooner
-						remember(packet.get_hash(), destination_hash, public_key, app_data);
+						remember(packet.get_hash(), destination_hash, public_key, app_data, dst_stamp_value, dst_lr_cost);
 					}
 
 					std::string signal_str;

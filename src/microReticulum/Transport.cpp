@@ -23,6 +23,7 @@
 #include "Log.h"
 #include "Cryptography/Random.h"
 #include "Cryptography/HKDF.h"
+#include "Cryptography/Stamps.h"
 #include "Utilities/OS.h"
 #include "Utilities/Persistence.h"
 
@@ -137,6 +138,22 @@ using namespace RNS::Persistence;
 /*static*/ std::set<std::reference_wrapper<const Interface>, std::less<const Interface>> Transport::_local_client_interfaces;
 
 /*static*/ std::map<Bytes, const Interface> Transport::_pending_local_path_requests;
+
+// Maximum number of concurrently queued proof-of-work stamp jobs
+static const size_t STAMP_JOBS_MAX = 16;
+
+// Maximum number of cached path request stamps
+static const size_t PR_STAMP_CACHE_MAX = 64;
+
+/*static*/ std::vector<Transport::StampJob> Transport::_stamp_jobs;
+/*static*/ std::map<Bytes, Transport::PendingAnnounce> Transport::_pending_announces;
+/*static*/ std::map<Bytes, Transport::PendingPR> Transport::_pending_prs;
+/*static*/ std::map<Bytes, Bytes> Transport::_pr_stamp_cache;
+/*static*/ double Transport::_stamp_destination_value = Type::Transport::DESTINATION_VALUE;
+/*static*/ double Transport::_stamp_pr_value = Type::Transport::PR_VALUE;
+/*static*/ double Transport::_stamp_lr_cost = Type::Transport::LR_COST;
+/*static*/ double Transport::_stamp_destination_cost = Type::Transport::DESTINATION_COST;
+/*static*/ double Transport::_stamp_pr_cost = Type::Transport::PR_COST;
 
 // CBA
 /*static*/ std::map<Bytes, Transport::PacketEntry> Transport::_packet_table;
@@ -372,6 +389,21 @@ DestinationEntry empty_destination_entry;
 
 	_jobs_running = false;
 
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+	// Initialize the destination stamp store regardless of transport
+	// mode: leaf nodes announce too, and re-mining announce stamps
+	// after every boot is far more costly than persisting them
+	if (Utilities::OS::get_filesystem()) {
+		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
+#if defined(ARDUINO)
+		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
+#endif
+		TRACE("Initializing destination stamp store...");
+		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
+			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+	}
+#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
+
 	// Start job loops
 	// CBA Threading
 	//p thread = threading.Thread(target=Transport.jobloop, daemon=True)
@@ -497,10 +529,130 @@ DestinationEntry empty_destination_entry;
 	}
 }
 
+/*static*/ void Transport::stamp_tick(uint64_t budget_ms) {
+	// Background proof-of-work stamp generation and its announce/link-key
+	// emission, pumped on every Reticulum::loop tick (Python mines stamps
+	// on worker threads; the loop-pumped port budgets the work per tick
+	// instead — jobs() runs far too rarely for a stamp to ever finish).
+	if (_jobs_locked) {
+		return;
+	}
+	if (_stamp_jobs.empty()) {
+		return;
+	}
+	std::vector<StampJob> stamps_ready;
+	try {
+			// Process background proof-of-work stamp generation with a
+			// bounded time budget per tick so the jobs loop stays
+			// responsive
+			try {
+				if (!_stamp_jobs.empty()) {
+					uint64_t deadline = OS::ltime() + (budget_ms ? budget_ms : Type::Transport::STAMP_BUDGET);
+					std::function<bool()> should_stop = [deadline]() { return OS::ltime() > deadline; };
+					for (auto iter = _stamp_jobs.begin(); iter != _stamp_jobs.end(); ) {
+						StampJob& job = *iter;
+
+						// Cull jobs that exceeded their generation timeout
+						if (job._timeout > 0 && OS::time() > job._timeout) {
+							if (job._type == StampJobType::PATH_REQUEST) {
+								WARNINGF("Path request stamp generation timed out for %s", job._destination_hash.toHex().c_str());
+								_pending_prs.erase(job._material);
+							}
+							else if (job._type == StampJobType::LINK_KEY) {
+								WARNINGF("Stamp generation timed out for link request to %s", job._destination_hash.toHex().c_str());
+								job._link.stamp_failed();
+							}
+							iter = _stamp_jobs.erase(iter);
+							continue;
+						}
+
+						bool found = false;
+						if (job._key_mode) {
+							found = Cryptography::Stamps::mine_stamped_key(job._material, job._cost, should_stop, job._prv, job._pub, job._value, job._rounds);
+						}
+						else {
+							found = Cryptography::Stamps::mine_stamp(Cryptography::Stamps::stamp_workblock(job._material), job._cost, job._size, should_stop, job._stamp, job._value, job._rounds);
+						}
+						if (found) {
+							stamps_ready.push_back(job);
+							iter = _stamp_jobs.erase(iter);
+							continue;
+						}
+						++iter;
+					}
+				}
+			}
+			catch (const std::bad_alloc&) {
+				ERROR("jobs: bad_alloc - out of memory mining stamps");
+			}
+			catch (const std::exception& e) {
+				ERRORF("jobs: failed to process stamp jobs: %s", e.what());
+			}
+
+	}
+	catch (const std::bad_alloc&) {
+		ERROR("jobs: bad_alloc - out of memory mining stamps");
+	}
+	catch (const std::exception& e) {
+		ERRORF("jobs: failed to process stamp jobs: %s", e.what());
+	}
+
+	// Emit announces for completed destination stamps
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::ANNOUNCE) continue;
+		auto pend_iter = _pending_announces.find(job._destination_hash);
+		auto dest_iter = _destinations.find(job._destination_hash);
+		if (dest_iter != _destinations.end()) {
+			Destination& destination = (*dest_iter).second;
+			destination.set_stamp(job._stamp, job._value);
+			if (pend_iter != _pending_announces.end()) {
+				const PendingAnnounce& pending = (*pend_iter).second;
+				DEBUGF("Emitting queued announce for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+				destination.announce(pending._app_data, pending._path_response, pending._attached_interface, pending._tag);
+			}
+		}
+		if (pend_iter != _pending_announces.end()) {
+			_pending_announces.erase(pend_iter);
+		}
+	}
+
+	// Cache completed path request stamps and re-dispatch the
+	// deferred path requests
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::PATH_REQUEST) continue;
+		_pr_stamp_cache[job._material] = job._stamp;
+		while (_pr_stamp_cache.size() > PR_STAMP_CACHE_MAX) {
+			_pr_stamp_cache.erase(_pr_stamp_cache.begin());
+		}
+		auto pend_iter = _pending_prs.find(job._material);
+		if (pend_iter != _pending_prs.end()) {
+			PendingPR pending = (*pend_iter).second;
+			_pending_prs.erase(pend_iter);
+			DEBUGF("Dispatching path request for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+			request_path(job._destination_hash, pending._on_interface, pending._tag, pending._recursive);
+		}
+	}
+
+	// Complete deferred link requests with their stamped keys
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::LINK_KEY) continue;
+		DEBUGF("Stamps ready for link request to %s (%lu key generations)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+		Link link = job._link;
+		if (link.set_stamped_keys(job._prv, job._pub)) {
+			link.initiate();
+		}
+		else {
+			link.stamp_failed();
+		}
+	}
+
+}
+
 /*static*/ void Transport::jobs() {
 	//TRACE("Transport::jobs()");
 
 	std::vector<Packet> outgoing;
+	std::vector<StampJob> stamps_ready;
 	std::map<Bytes, Interface> path_requests;	// destination_hash -> blocked_interface ({NONE} = no interface to avoid)
 	// Links whose resource watchdogs must be pumped. Ticking may send
 	// packets (e.g. resource advertisement retries) through
@@ -1126,6 +1278,72 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 			ERRORF("Error while sending management announces: %s", e.what());
 		}
 	}
+}
+
+/*static*/ void Transport::set_stamp_values(double destination_value, double pr_value, double lr_cost, double destination_cost, double pr_cost) {
+	_stamp_destination_value = std::max(0.0, std::min(destination_value, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_pr_value = std::max(0.0, std::min(pr_value, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_lr_cost = std::max(0.0, std::min(lr_cost, (double)Cryptography::Stamps::LINK_COST_CAP));
+	_stamp_destination_cost = std::max(0.0, std::min(destination_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_pr_cost = std::max(0.0, std::min(pr_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+}
+
+/*static*/ bool Transport::queue_link_stamp(const Link& link) {
+	TRACE("Transport::queue_link_stamp");
+	if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+		WARNINGF("Stamp job queue full, cannot stamp link request to %s", link.destination().hash().toHex().c_str());
+		return false;
+	}
+
+	StampJob job;
+	job._type = StampJobType::LINK_KEY;
+	job._key_mode = true;
+	job._destination_hash = link.destination().hash();
+	job._material = link.stamp_material();
+	job._cost = link.stamp_cost();
+	job._timeout = OS::time() + Type::Transport::LINK_STAMP_TIMEOUT;
+	job._link = link;
+	_stamp_jobs.push_back(job);
+
+	DEBUGF("Queued stamped key generation with cost %f for link request to %s", job._cost, link.destination().hash().toHex().c_str());
+	return true;
+}
+
+/*static*/ bool Transport::queue_destination_stamp(const Destination& destination, const Bytes& app_data, bool path_response, const Interface& attached_interface, const Bytes& tag) {
+	TRACE("Transport::queue_destination_stamp");
+	if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+		WARNINGF("Stamp job queue full, dropping announce for %s", destination.hash().toHex().c_str());
+		return false;
+	}
+
+	Bytes material = destination.stamp_material();
+	if (std::any_of(_stamp_jobs.begin(), _stamp_jobs.end(), [&material](const StampJob& job) { return job._material == material; })) {
+		TRACEF("Stamp generation already queued for %s", destination.hash().toHex().c_str());
+		return true;
+	}
+
+	StampJob job;
+	job._type = StampJobType::ANNOUNCE;
+	job._destination_hash = destination.hash();
+	job._material = material;
+	job._cost = destination.target_stamp_value();
+	job._size = Type::Identity::STAMPLENGTH;
+	_stamp_jobs.push_back(job);
+
+	// Store the announce parameters for emission once the stamp is
+	// ready. Only the first queued announce is emitted, matching the
+	// reference behavior of dropping duplicate queue entries.
+	if (_pending_announces.find(destination.hash()) == _pending_announces.end()) {
+		PendingAnnounce pending;
+		pending._app_data = app_data;
+		pending._path_response = path_response;
+		pending._attached_interface = attached_interface;
+		pending._tag = tag;
+		_pending_announces[destination.hash()] = pending;
+	}
+
+	DEBUGF("Queued stamp generation with cost %f for destination %s", job._cost, destination.hash().toHex().c_str());
+	return true;
 }
 
 // Interface access codes (Python RNS Transport.transmit/inbound; ported
@@ -3759,12 +3977,46 @@ will announce it.
 		request_tag = tag;
 	}
 
-	Bytes path_request_data;
-	if (Reticulum::transport_enabled()) {
-		path_request_data = destination_hash + _identity.hash() + request_tag;
-	}
-	else {
-		path_request_data = destination_hash + request_tag;
+	// From version 1.6.0, path requests always carry transport ID
+	Bytes path_request_data = destination_hash + _identity.hash() + request_tag;
+
+	// If a stamped extension is ready, include it. Otherwise, queue
+	// for background stamp generation and re-dispatch once ready.
+	if (Type::Transport::STAMP_PRS) {
+		Bytes material = destination_hash + request_tag;
+		auto cached = _pr_stamp_cache.find(material);
+		if (cached == _pr_stamp_cache.end()) {
+			if (_pending_prs.find(material) != _pending_prs.end()) {
+				TRACEF("Path request stamp generation already queued for %s", destination_hash.toHex().c_str());
+				return;
+			}
+			if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+				WARNINGF("Stamp job queue full, dropping path request for %s", destination_hash.toHex().c_str());
+				return;
+			}
+			StampJob job;
+			job._type = StampJobType::PATH_REQUEST;
+			job._destination_hash = destination_hash;
+			job._material = material;
+			job._cost = stamp_pr_value();
+			job._size = Type::Identity::STAMPLENGTH;
+			job._timeout = OS::time() + Type::Transport::PR_STAMP_TIMEOUT;
+			_stamp_jobs.push_back(job);
+
+			PendingPR pending;
+			pending._on_interface = on_interface;
+			pending._tag = request_tag;
+			pending._recursive = recursive;
+			pending._queued_at = OS::time();
+			_pending_prs[material] = pending;
+			_path_requests[destination_hash] = OS::time();
+			DEBUGF("Queued stamp generation for path request to %s", destination_hash.toHex().c_str());
+			return;
+		}
+		uint8_t ext_header[2] = {Type::Identity::EXTPAYLOADMARKER, 0x00};
+		Bytes ext_payload;
+		ext_payload << Bytes(ext_header, 2) << (*cached).second;
+		path_request_data << ext_payload;
 	}
 
 	Destination path_request_dst({Type::NONE}, Type::Destination::OUT, Type::Destination::PLAIN, Type::Transport::APP_NAME, "path.request");
@@ -4293,6 +4545,33 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
 				//TRACEF("Transport::path_request_handler: tag_bytes: %s", tag_bytes.toHex().c_str());
 				if (tag_bytes.size() > Type::Identity::TRUNCATED_HASHLENGTH/8) {
 					tag_bytes = tag_bytes.left(Type::Identity::TRUNCATED_HASHLENGTH/8);
+				}
+
+				// Stamp verification for the 1.6.0+ stamped format
+				// (dst_hash|tid|tag|ext), where the extension payload is
+				// the marker, flags and a detached stamp
+				bool stamp_ok = false;
+				if (Type::Transport::STAMPS_ENABLED) {
+					if (data.size() == Type::Identity::TRUNCATED_HASHLENGTH/8*3 + 2 + Type::Identity::STAMPLENGTH) {
+						Bytes ext_payload = data.right(2 + Type::Identity::STAMPLENGTH);
+						if (ext_payload.data()[0] == Type::Identity::EXTPAYLOADMARKER) {
+							Bytes stamp = ext_payload.mid(2);
+							stamp_ok = Cryptography::Stamps::stamp_valid(stamp, stamp_pr_cost(), destination_hash + tag_bytes);
+							if (!stamp_ok) {
+								DEBUGF("Invalid or insufficient path request stamp for %s", destination_hash.toHex().c_str());
+							}
+						}
+						else {
+							DEBUGF("Unrecognized stamp payload in path request for %s", destination_hash.toHex().c_str());
+						}
+					}
+					else {
+						DEBUGF("Unstamped path request for %s", destination_hash.toHex().c_str());
+					}
+
+					if (!stamp_ok && Type::Transport::STAMPS_ENFORCED) {
+						return;
+					}
 				}
 
 				Bytes unique_tag = destination_hash + tag_bytes;

@@ -19,17 +19,18 @@
 using namespace RNS;
 using namespace RNS::Persistence;
 
-// Encodes an IdentityEntry as a 4-element MsgPack array:
-//   [timestamp, packet_hash, public_key, app_data]
+// Encodes an IdentityEntry as a MsgPack array:
+//   [timestamp, packet_hash, public_key, app_data, stamp_value, lr_cost]
 //
 // New fields are appended by bumping the array length; old decoders see the
-// extra elements as trailing array members they can ignore.
+// extra elements as trailing array members they can ignore, and this decoder
+// treats missing trailing elements as defaults.
 /*static*/ std::vector<uint8_t> microStore::Codec<IdentityEntry>::encode(const IdentityEntry& entry) {
 
 	if (!entry) return {};
 
 	MsgPack::Packer p;
-	p.packArraySize(4);
+	p.packArraySize(6);
 
 	// timestamp
 	p.packFloat64(entry._timestamp);
@@ -42,6 +43,12 @@ using namespace RNS::Persistence;
 
 	// app_data
 	p.packBinary(entry._app_data.data(), entry._app_data.size());
+
+	// stamp_value
+	p.packFloat64(entry._stamp_value);
+
+	// lr_cost
+	p.packFloat64(entry._lr_cost);
 
 	return std::vector<uint8_t>(p.data(), p.data() + p.size());
 }
@@ -78,6 +85,15 @@ using namespace RNS::Persistence;
 		MsgPack::bin_t<uint8_t> b;
 		if (!u.deserialize(b)) return false;
 		entry._app_data = Bytes(b.data(), b.size());
+	}
+
+	// stamp_value and lr_cost are optional trailing fields for
+	// backwards compatibility with older persisted records
+	if (n >= 5) {
+		if (!u.deserialize(entry._stamp_value)) return false;
+	}
+	if (n >= 6) {
+		if (!u.deserialize(entry._lr_cost)) return false;
 	}
 
 	return true;

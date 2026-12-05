@@ -363,6 +363,32 @@ namespace RNS {
 		static void start(const Reticulum& reticulum_instance);
 		static void loop();
 		static void jobs();
+		// stamp generation + ready-stamp emission, pumped every loop tick
+		static void stamp_tick(uint64_t budget_ms = 0);
+
+		// Queues a destination announce stamp for background
+		// generation. When the stamp is ready, the pending announce is
+		// emitted from the Transport jobs loop. Returns false if the
+		// stamp queue is full.
+		static bool queue_destination_stamp(const Destination& destination, const Bytes& app_data, bool path_response, const Interface& attached_interface, const Bytes& tag);
+
+		// Queues generation of a stamped X25519 key for a deferred
+		// link request. Returns false if the stamp queue is full.
+		static bool queue_link_stamp(const Link& link);
+
+		// Stamp generation targets and enforcement thresholds. The
+		// defaults match RNS 1.6.2 and can be lowered for constrained
+		// devices at the cost of compatibility with stamp-enforcing
+		// peers.
+		static double stamp_destination_value() { return _stamp_destination_value; }
+		static double stamp_pr_value() { return _stamp_pr_value; }
+		static double stamp_lr_cost() { return _stamp_lr_cost; }
+		// Required announce stamp cost when no interface-specific cost
+		// is configured
+		static double stamp_destination_cost() { return _stamp_destination_cost; }
+		// Required path request stamp cost
+		static double stamp_pr_cost() { return _stamp_pr_cost; }
+		static void set_stamp_values(double destination_value, double pr_value, double lr_cost, double destination_cost, double pr_cost);
 		static const Bytes ifac_mask(const Interface& interface, const Bytes& raw);
 		static const Bytes ifac_unmask(const Interface& interface, const Bytes& raw);
 		static bool transmit(Interface& interface, const Bytes& raw);
@@ -625,6 +651,49 @@ namespace RNS {
 		static std::set<std::reference_wrapper<const Interface>, std::less<const Interface>> _local_client_interfaces;
 
 		static std::map<Bytes, const Interface> _pending_local_path_requests;
+
+		// Background proof-of-work stamp generation
+		enum class StampJobType {
+			ANNOUNCE,
+			PATH_REQUEST,
+			LINK_KEY,
+		};
+		struct StampJob {
+			StampJobType _type = StampJobType::ANNOUNCE;
+			Bytes _destination_hash;
+			Bytes _material;
+			double _cost = 0;
+			uint8_t _size = 14;
+			bool _key_mode = false;
+			Bytes _stamp;
+			Bytes _prv;
+			Bytes _pub;
+			double _value = 0;
+			uint32_t _rounds = 0;
+			double _timeout = 0;
+			Link _link;
+		};
+		struct PendingAnnounce {
+			Bytes _app_data;
+			bool _path_response = false;
+			Interface _attached_interface{Type::NONE};
+			Bytes _tag;
+		};
+		struct PendingPR {
+			Interface _on_interface{Type::NONE};
+			Bytes _tag;
+			bool _recursive = false;
+			double _queued_at = 0;
+		};
+		static std::vector<StampJob> _stamp_jobs;
+		static std::map<Bytes, PendingAnnounce> _pending_announces;
+		static std::map<Bytes, PendingPR> _pending_prs;
+		static std::map<Bytes, Bytes> _pr_stamp_cache;
+		static double _stamp_destination_value;
+		static double _stamp_pr_value;
+		static double _stamp_lr_cost;
+		static double _stamp_destination_cost;
+		static double _stamp_pr_cost;
 
 		// CBA
 		static PacketTable _packet_table;           // A lookup table containing announce packets for known paths

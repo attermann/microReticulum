@@ -23,6 +23,7 @@
 #include "Cryptography/Token.h"
 #include "Utilities/Memory.h"
 #include "Persistence/IdentityEntry.h"
+#include "Persistence/StampEntry.h"
 
 #include <map>
 #include <string>
@@ -38,10 +39,19 @@ namespace RNS {
 
 	public:
 		using IdentityEntry = Persistence::IdentityEntry;
+		using StampEntry = Persistence::StampEntry;
 
 	private:
+#ifndef RNS_DESTINATION_STAMPS_SEGMENT_SIZE
+#define RNS_DESTINATION_STAMPS_SEGMENT_SIZE 4096
+#endif
+#ifndef RNS_DESTINATION_STAMPS_SEGMENT_COUNT
+#define RNS_DESTINATION_STAMPS_SEGMENT_COUNT 4
+#endif
 		static Persistence::KnownStore _known_store;
 		static Persistence::KnownDestinations _known_destinations;
+		static Persistence::StampStore _stamp_store;
+		static Persistence::DestinationStamps _destination_stamps;
 		// CBA
 		static uint16_t _known_destinations_maxsize;
 		static uint32_t _known_store_segment_size;
@@ -113,9 +123,21 @@ namespace RNS {
 		void prove(const Packet& packet) const;
 
 		static const Identity from_file(const char* path);
-		static void remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data = {Bytes::NONE});
+		static void remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data = {Bytes::NONE}, double stamp_value = 0, double lr_cost = -1);
 		static Identity recall(const Bytes& destination_hash);
 		static Bytes recall_app_data(const Bytes& destination_hash);
+		// Recall the stamp value of the last-heard announce for a
+		// destination, or a negative value if the destination is unknown
+		static double recall_stamp_value(const Bytes& destination_hash);
+		// Recall the link request stamp cost announced by a destination,
+		// or NaN if the destination is unknown or announced no cost
+		static double recall_link_cost(const Bytes& destination_hash);
+		// Persists the one-shot announce stamp for a destination so it
+		// does not have to be re-mined after a restart
+		static bool store_destination_stamp(const Bytes& destination_hash, const Bytes& stamp, double stamp_value);
+		// Loads a persisted announce stamp for a destination, re-validating
+		// it against the required value for the given stamp material
+		static bool load_destination_stamp(const Bytes& destination_hash, const Bytes& material, double required_value, Bytes& stamp, double& stamp_value);
 
 		/*
 		Get a SHA-256 hash of passed data.

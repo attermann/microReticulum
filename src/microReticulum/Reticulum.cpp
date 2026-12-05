@@ -244,7 +244,11 @@ void Reticulum::loop() {
 				filesystem.loop();
 			}
 
-			// Perform Transport processing
+			// Perform Transport processing. Stamp jobs are pumped on every
+			// tick: Python mines stamps on worker threads, so they are not
+			// bound to the jobs interval; the loop-pumped port budgets the
+			// work per tick instead.
+			RNS::Transport::stamp_tick();
 			RNS::Transport::loop();
 		}
 

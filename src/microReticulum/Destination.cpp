@@ -18,14 +18,39 @@
 #include "Interface.h"
 #include "Packet.h"
 #include "Log.h"
+#include "Cryptography/Stamps.h"
 
 #include <vector>
+#include <algorithm>
+#include <cmath>
 #include <time.h>
 #include <string.h>
 
 using namespace RNS;
 using namespace RNS::Type::Destination;
 using namespace RNS::Utilities;
+
+void Destination::set_stamp_value(double value) {
+	assert(_object);
+	_object->_target_value = std::min((double)Cryptography::Stamps::STAMP_COST_CAP, std::max(value, Transport::stamp_destination_value()));
+}
+
+double Destination::target_stamp_value() const {
+	assert(_object);
+	return std::min((double)Cryptography::Stamps::STAMP_COST_CAP, std::max(_object->_target_value, Transport::stamp_destination_value()));
+}
+
+void Destination::set_link_cost(double cost) {
+	assert(_object);
+	_object->_link_cost = std::max(0.0, std::min(cost, (double)Cryptography::Stamps::LINK_COST_CAP));
+}
+
+double Destination::link_cost() const {
+	assert(_object);
+	double cost = _object->_link_cost;
+	if (cost < 0) cost = Transport::stamp_lr_cost();
+	return std::max(0.0, std::min(cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+}
 
 Destination::Destination(const Identity& identity, const directions direction, const types type, const char* app_name, const char* aspects) : _object(new Object(identity)) {
 	assert(_object);
@@ -65,6 +90,18 @@ Destination::Destination(const Identity& identity, const directions direction, c
     //p self.name_hash = RNS.Identity.full_hash(self.expand_name(None, app_name, *aspects).encode("utf-8"))[:(RNS.Identity.NAME_HASH_LENGTH//8)]
 	_object->_name_hash = name_hash(app_name, aspects);
 	//TRACEF("Destination::Destination: name hash: %s", _object->_name_hash.toHex().c_str());
+
+	// Load a persisted announce stamp if one is available, so a
+	// restart does not have to re-mine the proof-of-work
+	if (Type::Transport::STAMP_DESTINATIONS && direction == IN && _object->_identity && _object->_type == SINGLE) {
+		Bytes stamp;
+		double stamp_value = 0;
+		if (Identity::load_destination_stamp(_object->_hash, stamp_material(), Transport::stamp_destination_cost(), stamp, stamp_value)) {
+			_object->_stamp = stamp;
+			_object->_stamp_value = stamp_value;
+			DEBUGF("Loaded stamp with value %f for %s", stamp_value, _object->_hash.toHex().c_str());
+		}
+	}
 
 	//TRACE("Destination::Destination: calling register_destination");
 	Transport::register_destination(*this);
@@ -282,6 +319,44 @@ Packet Destination::announce(const Bytes& app_data, bool path_response, const In
 			Bytes new_app_data(app_data);
 			if (new_app_data.empty() && !_object->_default_app_data.empty()) {
 				new_app_data = _object->_default_app_data;
+			}
+
+			// Stamp the announce. The stamp and the announced link
+			// request cost are carried in a trailing extension payload
+			// that is part of the signed app_data.
+			if (Type::Transport::STAMP_DESTINATIONS) {
+				if (!stamp()) {
+					if (send) {
+						// Queue for background stamp generation and
+						// announce emission once the stamp is ready
+						if (stamp_job_queued()) {
+							TRACEF("Destination::announce: stamp generation already queued for %s", _object->_hash.toHex().c_str());
+							return {Type::NONE};
+						}
+						if (Transport::queue_destination_stamp(*this, new_app_data, path_response, attached_interface, tag)) {
+							stamp_job_queued(true);
+						}
+						return {Type::NONE};
+					}
+					else {
+						// Mining synchronously, as the caller expects a
+						// complete packet to be returned
+						Bytes stamp;
+						double value = 0;
+						uint32_t rounds = 0;
+						if (!Cryptography::Stamps::mine_stamp(Cryptography::Stamps::stamp_workblock(stamp_material()), target_stamp_value(), Type::Identity::STAMPLENGTH, []() { return false; }, stamp, value, rounds)) {
+							ERRORF("Destination::announce: could not generate destination stamp for %s, announce cancelled", _object->_hash.toHex().c_str());
+							return {Type::NONE};
+						}
+						set_stamp(stamp, value);
+					}
+				}
+
+				Bytes cost_bytes = Cryptography::Stamps::cost_to_bytes(link_cost());
+				Bytes ext_payload;
+				uint8_t ext_header[2] = {Type::Identity::EXTPAYLOADMARKER, 0x00};
+				ext_payload << Bytes(ext_header, 2) << stamp() << Bytes(cost_bytes.data() + 1, 1) << Bytes(cost_bytes.data(), 1);
+				new_app_data << ext_payload;
 			}
 
 			Bytes signed_data;
