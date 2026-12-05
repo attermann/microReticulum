@@ -3165,6 +3165,14 @@ TRACEF("path_announce_emitted=%lu", path_announce_emitted);
 	if (!find_interface_from_hash(interface.get_hash())) {
 		_interfaces.push_back(interface);
 	}
+	// Local clients of a shared instance (parented by a local server
+	// interface) mirror Python's Transport.local_client_interfaces, which
+	// the LocalServerInterface populates at accept time. The parent check
+	// encodes the same condition, so centralising here covers every
+	// registration path.
+	if (is_local_client_interface(interface)) {
+		_local_client_interfaces.insert(interface);
+	}
 	// CBA TODO set or add transport as listener on interface to receive incoming packets?
 }
 
@@ -3176,6 +3184,14 @@ TRACEF("path_announce_emitted=%lu", path_announce_emitted);
 			[&](const Interface& i) { return i.get_hash() == hash; }),
 		_interfaces.end()
 	);
+	for (auto it = _local_client_interfaces.begin(); it != _local_client_interfaces.end(); ) {
+		if (it->get().get_hash() == hash) {
+			it = _local_client_interfaces.erase(it);
+		}
+		else {
+			++it;
+		}
+	}
 }
 
 /*static*/ void Transport::register_destination(Destination& destination) {
