@@ -1470,6 +1470,11 @@ const Bytes& Resource::hash() const {
 	return _object->_hash;
 }
 
+const Link& Resource::get_link() const {
+	assert(_object);
+	return _object->_link;
+}
+
 const Bytes& Resource::request_id() const {
 	assert(_object);
 	return _object->_request_id;

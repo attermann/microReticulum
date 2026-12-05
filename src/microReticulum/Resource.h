@@ -158,6 +158,9 @@ namespace RNS {
 		const Bytes& data() const;
 		Type::Resource::status status() const;
 		size_t size() const;
+		// Python Resource.link: the link this resource is transferring over
+		// (needed by resource-concluded callbacks to attribute a sender).
+		const Link& get_link() const;
 		size_t total_size() const;
 		bool is_response() const;
 		bool initiator() const;
