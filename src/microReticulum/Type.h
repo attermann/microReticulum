@@ -347,6 +347,7 @@ namespace RNS { namespace Type {
 			TIMEOUT            = 0x01,
 			INITIATOR_CLOSED   = 0x02,
 			DESTINATION_CLOSED = 0x03,
+			STAMP_FAILURE      = 0x04,
 		};
 
 		enum resource_strategy {

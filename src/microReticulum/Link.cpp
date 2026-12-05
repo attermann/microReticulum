@@ -25,6 +25,7 @@
 #include "Cryptography/HKDF.h"
 #include "Cryptography/Token.h"
 #include "Cryptography/Random.h"
+#include "Cryptography/Stamps.h"
 #include "Utilities/OS.h"
 
 #define MSGPACK_DEBUGLOG_ENABLE 0
@@ -169,21 +170,57 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 		_object->_expected_hops = Transport::hops_to(_object->_destination.hash());
 		_object->_establishment_timeout = Reticulum::get_instance().get_first_hop_timeout(destination.hash());
 		_object->_establishment_timeout += ESTABLISHMENT_TIMEOUT_PER_HOP * std::max((uint8_t)1, Transport::hops_to(destination.hash()));
-		_object->_prv     = Cryptography::X25519PrivateKey::generate();
 		_object->_sig_prv = Cryptography::Ed25519PrivateKey::generate();
 	}
-	assert(_object->_prv);
 	assert(_object->_sig_prv);
 
-	_object->_pub           = _object->_prv->public_key();
-	assert(_object->_pub);
-	_object->_pub_bytes     = _object->_pub->public_bytes();
-	TRACEF("Link::load_private_key: pub bytes:     %s", _object->_pub_bytes.toHex().c_str());
+	// Link request stamping. When the destination announced a link
+	// request cost (or always-stamping is enabled), key generation is
+	// deferred until a stamped X25519 key carrying that cost has been
+	// mined, matching the reference implementation.
+	double stamp_cost = 0;
+	if (_object->_initiator) {
+		stamp_cost = Identity::recall_link_cost(_object->_destination.hash());
+		if (std::isnan(stamp_cost) && Type::Transport::ALWAYS_STAMP_LRS) {
+			stamp_cost = Transport::stamp_lr_cost();
+		}
+	}
+	_object->_defer_keys = _object->_initiator && Type::Transport::STAMP_LRS && stamp_cost > 0;
+
+	if (!_object->_defer_keys) {
+		_object->_prv = Cryptography::X25519PrivateKey::generate();
+	}
+	assert(_object->_prv || _object->_defer_keys);
+
+	if (_object->_prv) {
+		_object->_pub           = _object->_prv->public_key();
+		assert(_object->_pub);
+		_object->_pub_bytes     = _object->_pub->public_bytes();
+		TRACEF("Link::load_private_key: pub bytes:     %s", _object->_pub_bytes.toHex().c_str());
+	}
 
 	_object->_sig_pub       = _object->_sig_prv->public_key();
 	assert(_object->_sig_pub);
 	_object->_sig_pub_bytes = _object->_sig_pub->public_bytes();
 	TRACEF("Link::load_private_key: sig pub bytes: %s", _object->_sig_pub_bytes.toHex().c_str());
+
+	if (_object->_defer_keys) {
+		_object->_stamp_cost = stamp_cost;
+		_object->_stamp_material = _object->_destination.hash() + _object->_sig_pub_bytes;
+		_object->_stamp_status = 1;
+		if (!Transport::queue_link_stamp(*this)) {
+			ERRORF("Link request stamp queue full, cannot establish link to %s", _object->_destination.toString().c_str());
+			_object->_stamp_status = 3;
+			_object->_teardown_reason = Type::Link::STAMP_FAILURE;
+			_object->_status = Type::Link::CLOSED;
+			link_closed();
+			MEM("Link object created");
+			return;
+		}
+		DEBUGF("Deferred link request key generation for %s until stamp is mined", _object->_destination.toString().c_str());
+		MEM("Link object created");
+		return;
+	}
 
 	if (!peer_pub_bytes) {
 		_object->_peer_pub = nullptr;
@@ -202,29 +239,7 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 	}
 
 	if (_object->_initiator) {
-		Bytes signalling_bytes;
-		uint16_t nh_hw_mtu = Transport::next_hop_interface_hw_mtu(destination.hash());
-		if (RNS::Reticulum::link_mtu_discovery() && nh_hw_mtu) {
-			signalling_bytes = Link::signalling_bytes(nh_hw_mtu, _object->_mode);
-			DEBUGF("Signalling link MTU of %d for link", nh_hw_mtu);
-		}
-		else {
-			signalling_bytes = Link::signalling_bytes(RNS::Type::Reticulum::MTU, _object->_mode);
-		}
-		TRACEF("Establishing link with mode %d", _object->_mode);
-        //p self.request_data = self.pub_bytes+self.sig_pub_bytes+signalling_bytes
-		_object->_request_data = _object->_pub_bytes + _object->_sig_pub_bytes + signalling_bytes;
-		_object->_packet = Packet(destination, _object->_request_data).packet_type(RNS::Type::Packet::LINKREQUEST);
-		_object->_packet.pack();
-		_object->_establishment_cost += _object->_packet.raw().size();
-		set_link_id(_object->_packet);
-		Transport::register_link(*this);
-		_object->_request_time = OS::time();
-		start_watchdog();
-		_object->_packet.send();
-		had_outbound();
-		DEBUGF("Link request %s sent to %s", _object->_link_id.toHex().c_str(), _object->_destination.toString().c_str());
-		TRACEF("Establishment timeout is %f for link request %s", _object->_establishment_timeout, _object->_link_id.toHex().c_str());
+		initiate();
 	}
 
 	// CBA LINK
@@ -294,11 +309,87 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 	return RNS::Identity::truncated_hash(hashable_part);
 }
 
+void Link::initiate() {
+	assert(_object);
+	if (_object->_status != Type::Link::PENDING) return;
+	if (!_object->_prv) return;
+
+	const Destination& destination = _object->_destination;
+	Bytes signalling_bytes;
+	uint16_t nh_hw_mtu = Transport::next_hop_interface_hw_mtu(destination.hash());
+	if (RNS::Reticulum::link_mtu_discovery() && nh_hw_mtu) {
+		signalling_bytes = Link::signalling_bytes(nh_hw_mtu, _object->_mode);
+		DEBUGF("Signalling link MTU of %d for link", nh_hw_mtu);
+	}
+	else {
+		signalling_bytes = Link::signalling_bytes(RNS::Type::Reticulum::MTU, _object->_mode);
+	}
+	TRACEF("Establishing link with mode %d", _object->_mode);
+	//p self.request_data = self.pub_bytes+self.sig_pub_bytes+signalling_bytes
+	_object->_request_data = _object->_pub_bytes + _object->_sig_pub_bytes + signalling_bytes;
+	_object->_packet = Packet(destination, _object->_request_data).packet_type(RNS::Type::Packet::LINKREQUEST);
+	_object->_packet.pack();
+	_object->_establishment_cost += _object->_packet.raw().size();
+	set_link_id(_object->_packet);
+	Transport::register_link(*this);
+	_object->_request_time = OS::time();
+	start_watchdog();
+	_object->_packet.send();
+	had_outbound();
+	DEBUGF("Link request %s sent to %s", _object->_link_id.toHex().c_str(), _object->_destination.toString().c_str());
+	TRACEF("Establishment timeout is %f for link request %s", _object->_establishment_timeout, _object->_link_id.toHex().c_str());
+}
+
+bool Link::set_stamped_keys(const Bytes& prv, const Bytes& pub) {
+	assert(_object);
+	if (_object->_status != Type::Link::PENDING) return false;
+
+	Cryptography::X25519PrivateKey::Ptr key = Cryptography::X25519PrivateKey::from_private_bytes(prv);
+	if (!(key->public_key()->public_bytes() == pub)) {
+		WARNING("Stamped link request key generation mismatch, aborting link establishment");
+		return false;
+	}
+	_object->_prv = key;
+	_object->_prv_bytes = prv;
+	_object->_pub = key->public_key();
+	_object->_pub_bytes = _object->_pub->public_bytes();
+	_object->_stamp_status = 2;
+	return true;
+}
+
+void Link::stamp_failed() {
+	assert(_object);
+	if (_object->_status == Type::Link::CLOSED) return;
+	_object->_teardown_reason = Type::Link::STAMP_FAILURE;
+	_object->_stamp_status = 3;
+	_object->_status = Type::Link::CLOSED;
+	link_closed();
+}
+
+Bytes Link::stamp_material() const { assert(_object); return _object->_stamp_material; }
+double Link::stamp_cost() const { assert(_object); return _object->_stamp_cost; }
+int8_t Link::stamp_status() const { assert(_object); return _object->_stamp_status; }
+
 /*static*/ Link Link::validate_request( const Destination& owner, const Bytes& data, const Packet& packet) {
 	if (data.size() == ECPUBSIZE || data.size() == ECPUBSIZE + LINK_MTU_SIZE) {
 		try {
-			Link link({Type::NONE}, nullptr, nullptr, owner, data.left(ECPUBSIZE/2), data.mid(ECPUBSIZE/2, ECPUBSIZE/2));
+			Bytes peer_pub_bytes = data.left(ECPUBSIZE/2);
+			Bytes peer_sig_pub_bytes = data.mid(ECPUBSIZE/2, ECPUBSIZE/2);
+
+			// The initiator's ephemeral X25519 public key acts as the
+			// link request stamp, mined for the link cost announced by
+			// the destination
+			Bytes stamp_material = owner.hash() + peer_sig_pub_bytes;
+			double stamp_value = Cryptography::Stamps::stamp_value(stamp_material, peer_pub_bytes);
+			if (Type::Transport::LR_STAMPS_ENFORCED && !Cryptography::Stamps::stamp_valid(peer_pub_bytes, owner.link_cost(), stamp_material)) {
+				DEBUGF("Insufficient link request stamp value %f for %s, dropping request", stamp_value, link_id_from_lr_packet(packet).toHex().c_str());
+				return {Type::NONE};
+			}
+
+			Link link({Type::NONE}, nullptr, nullptr, owner, peer_pub_bytes, peer_sig_pub_bytes);
 			link.set_link_id(packet);
+			link._object->_stamp_cost = stamp_value;
+			link._object->_stamp_status = 2;
 
 			if (data.size() == ECPUBSIZE + LINK_MTU_SIZE) {
 				DEBUG("Link request includes MTU signalling"); // TODO: Remove debug

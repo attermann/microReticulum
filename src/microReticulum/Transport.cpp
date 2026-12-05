@@ -549,6 +549,10 @@ DestinationEntry empty_destination_entry;
 								WARNINGF("Path request stamp generation timed out for %s", job._destination_hash.toHex().c_str());
 								_pending_prs.erase(job._material);
 							}
+							else if (job._type == StampJobType::LINK_KEY) {
+								WARNINGF("Stamp generation timed out for link request to %s", job._destination_hash.toHex().c_str());
+								job._link.stamp_failed();
+							}
 							iter = _stamp_jobs.erase(iter);
 							continue;
 						}
@@ -1171,6 +1175,19 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		}
 	}
 
+	// Complete deferred link requests with their stamped keys
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::LINK_KEY) continue;
+		DEBUGF("Stamps ready for link request to %s (%lu key generations)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+		Link link = job._link;
+		if (link.set_stamped_keys(job._prv, job._pub)) {
+			link.initiate();
+		}
+		else {
+			link.stamp_failed();
+		}
+	}
+
 	// Pump resource watchdogs outside the jobs section (see links_to_tick)
 	for (auto& link : links_to_tick) {
 		if (link.status() != Type::Link::CLOSED) {
@@ -1231,6 +1248,27 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 	_stamp_lr_cost = std::max(0.0, std::min(lr_cost, (double)Cryptography::Stamps::LINK_COST_CAP));
 	_stamp_destination_cost = std::max(0.0, std::min(destination_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
 	_stamp_pr_cost = std::max(0.0, std::min(pr_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+}
+
+/*static*/ bool Transport::queue_link_stamp(const Link& link) {
+	TRACE("Transport::queue_link_stamp");
+	if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+		WARNINGF("Stamp job queue full, cannot stamp link request to %s", link.destination().hash().toHex().c_str());
+		return false;
+	}
+
+	StampJob job;
+	job._type = StampJobType::LINK_KEY;
+	job._key_mode = true;
+	job._destination_hash = link.destination().hash();
+	job._material = link.stamp_material();
+	job._cost = link.stamp_cost();
+	job._timeout = OS::time() + Type::Transport::LINK_STAMP_TIMEOUT;
+	job._link = link;
+	_stamp_jobs.push_back(job);
+
+	DEBUGF("Queued stamped key generation with cost %f for link request to %s", job._cost, link.destination().hash().toHex().c_str());
+	return true;
 }
 
 /*static*/ bool Transport::queue_destination_stamp(const Destination& destination, const Bytes& app_data, bool path_response, const Interface& attached_interface, const Bytes& tag) {

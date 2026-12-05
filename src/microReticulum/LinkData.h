@@ -107,6 +107,14 @@ namespace RNS {
 		Cryptography::Ed25519PublicKey::Ptr _sig_pub;
 		Bytes _sig_pub_bytes;
 
+		// Link request stamping. When stamping is enabled, the
+		// initiator defers key generation until a stamped X25519 key
+		// carrying the announced link cost has been mined.
+		double _stamp_cost = 0;
+		Bytes _stamp_material;
+		int8_t _stamp_status = 0;   // 0 = none, 1 = pending, 2 = ok, 3 = failed
+		bool _defer_keys = false;
+
 		Cryptography::X25519PublicKey::Ptr _peer_pub;
 		Bytes _peer_pub_bytes;
 

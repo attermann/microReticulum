@@ -45,7 +45,7 @@ void Destination::set_link_cost(double cost) {
 	_object->_link_cost = std::max(0.0, std::min(cost, (double)Cryptography::Stamps::LINK_COST_CAP));
 }
 
-double Destination::link_cost() {
+double Destination::link_cost() const {
 	assert(_object);
 	double cost = _object->_link_cost;
 	if (cost < 0) cost = Transport::stamp_lr_cost();

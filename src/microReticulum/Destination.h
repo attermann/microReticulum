@@ -177,7 +177,7 @@ namespace RNS {
 		// Returns the link request stamp cost announced for this
 		// destination. If no destination-specific cost has been set,
 		// the default link request cost is returned.
-		double link_cost();
+		double link_cost() const;
 
 		// The material that announce stamps for this destination are
 		// mined against

@@ -370,6 +370,10 @@ namespace RNS {
 		// stamp queue is full.
 		static bool queue_destination_stamp(const Destination& destination, const Bytes& app_data, bool path_response, const Interface& attached_interface, const Bytes& tag);
 
+		// Queues generation of a stamped X25519 key for a deferred
+		// link request. Returns false if the stamp queue is full.
+		static bool queue_link_stamp(const Link& link);
+
 		// Stamp generation targets and enforcement thresholds. The
 		// defaults match RNS 1.6.2 and can be lowered for constrained
 		// devices at the cost of compatibility with stamp-enforcing
@@ -665,6 +669,7 @@ namespace RNS {
 			double _value = 0;
 			uint32_t _rounds = 0;
 			double _timeout = 0;
+			Link _link;
 		};
 		struct PendingAnnounce {
 			Bytes _app_data;

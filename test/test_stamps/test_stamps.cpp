@@ -128,6 +128,19 @@ void testMineStamp() {
 	TEST_ASSERT_TRUE(rounds > 0);
 }
 
+void testPythonStampedKey() {
+	// Generated with Python RNS 1.6.2: generate_stamped_key(material, 12.0)
+	// The public key acts as the stamp for the material
+	Bytes material = from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627");
+	Bytes prv = from_hex("d080627c882e137795ea834f3a345c30598528d01285c1183a57e0ce2e305e4e");
+	Bytes pub = from_hex("28b2d5b9dbd0b714fefc98608cab62943ab02ca7ae3c13fc4bc737e9e37e6d71");
+	TEST_ASSERT_TRUE(Cryptography::Stamps::stamp_valid(pub, 12.0, material));
+	TEST_ASSERT_EQUAL_UINT32((uint32_t)lround(12.0625 * 256), (uint32_t)lround(Cryptography::Stamps::stamp_value(material, pub) * 256));
+	// The mined keypair must be loadable and derive the stamped public key
+	Cryptography::X25519PrivateKey::Ptr key = Cryptography::X25519PrivateKey::from_private_bytes(prv);
+	TEST_ASSERT_TRUE(pub == key->public_key()->public_bytes());
+}
+
 void testMineStampedKey() {
 	// Cost 8 requires on average 256 key generations
 	Bytes prv;
@@ -166,6 +179,7 @@ int runUnityTests(void) {
 	RUN_TEST(testTargets);
 	RUN_TEST(testStampValues);
 	RUN_TEST(testPythonGeneratedStamp);
+	RUN_TEST(testPythonStampedKey);
 	RUN_TEST(testMineStamp);
 	RUN_TEST(testMineStampedKey);
 	RUN_TEST(testAbort);
