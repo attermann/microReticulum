@@ -389,6 +389,21 @@ DestinationEntry empty_destination_entry;
 
 	_jobs_running = false;
 
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+	// Initialize the destination stamp store regardless of transport
+	// mode: leaf nodes announce too, and re-mining announce stamps
+	// after every boot is far more costly than persisting them
+	if (Utilities::OS::get_filesystem()) {
+		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
+#if defined(ARDUINO)
+		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
+#endif
+		TRACE("Initializing destination stamp store...");
+		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
+			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+	}
+#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
+
 	// Start job loops
 	// CBA Threading
 	//p thread = threading.Thread(target=Transport.jobloop, daemon=True)

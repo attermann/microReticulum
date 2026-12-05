@@ -196,6 +196,7 @@ namespace RNS {
 			_object->_stamp = stamp;
 			_object->_stamp_value = value;
 			_object->_stamp_job_queued = false;
+			Identity::store_destination_stamp(_object->_hash, stamp, value);
 		}
 		inline bool stamp_job_queued() { assert(_object); return _object->_stamp_job_queued; }
 		inline void stamp_job_queued(bool queued) { assert(_object); _object->_stamp_job_queued = queued; }

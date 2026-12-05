@@ -91,6 +91,18 @@ Destination::Destination(const Identity& identity, const directions direction, c
 	_object->_name_hash = name_hash(app_name, aspects);
 	//TRACEF("Destination::Destination: name hash: %s", _object->_name_hash.toHex().c_str());
 
+	// Load a persisted announce stamp if one is available, so a
+	// restart does not have to re-mine the proof-of-work
+	if (Type::Transport::STAMP_DESTINATIONS && direction == IN && _object->_identity && _object->_type == SINGLE) {
+		Bytes stamp;
+		double stamp_value = 0;
+		if (Identity::load_destination_stamp(_object->_hash, stamp_material(), Transport::stamp_destination_cost(), stamp, stamp_value)) {
+			_object->_stamp = stamp;
+			_object->_stamp_value = stamp_value;
+			DEBUGF("Loaded stamp with value %f for %s", stamp_value, _object->_hash.toHex().c_str());
+		}
+	}
+
 	//TRACE("Destination::Destination: calling register_destination");
 	Transport::register_destination(*this);
 

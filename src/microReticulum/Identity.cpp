@@ -62,6 +62,13 @@ using namespace RNS::Utilities;
 #endif
 /*static*/ Persistence::KnownDestinations Identity::_known_destinations(Identity::_known_store);
 
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+/*static*/ Persistence::StampStore Identity::_stamp_store(RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+#else
+/*static*/ Persistence::StampStore Identity::_stamp_store;
+#endif
+/*static*/ Persistence::DestinationStamps Identity::_destination_stamps(Identity::_stamp_store);
+
 Identity::Identity(bool create_keys /*= true*/) : _object(new Object()) {
 	if (create_keys) {
 		createKeys();
@@ -291,6 +298,38 @@ Can be used to load previously created and saved identities into Reticulum.
 		return identity_data._stamp_value;
 	}
 	return -1;
+}
+
+/*static*/ bool Identity::store_destination_stamp(const Bytes& destination_hash, const Bytes& stamp, double stamp_value) {
+	TRACE("Identity::store_destination_stamp...");
+	StampEntry entry(stamp, stamp_value, OS::time());
+	if (!_destination_stamps.put(destination_hash, entry)) {
+		ERRORF("store_destination_stamp: failed to persist stamp for %s", destination_hash.toHex().c_str());
+		return false;
+	}
+	return true;
+}
+
+/*static*/ bool Identity::load_destination_stamp(const Bytes& destination_hash, const Bytes& material, double required_value, Bytes& stamp, double& stamp_value) {
+	TRACE("Identity::load_destination_stamp...");
+	StampEntry entry;
+	if (!_destination_stamps.get(destination_hash, entry) || !entry) {
+		return false;
+	}
+
+	if (entry._stamp.size() != Type::Identity::STAMPLENGTH) {
+		DEBUGF("Stored stamp for %s has invalid format. Regenerating on next announce.", destination_hash.toHex().c_str());
+		return false;
+	}
+
+	if (!Cryptography::Stamps::stamp_valid(entry._stamp, required_value, material)) {
+		DEBUGF("Stored stamp for %s has value %f, below required %f. Regenerating on next announce.", destination_hash.toHex().c_str(), entry._stamp_value, required_value);
+		return false;
+	}
+
+	stamp = entry._stamp;
+	stamp_value = entry._stamp_value;
+	return true;
 }
 
 /*static*/ double Identity::recall_link_cost(const Bytes& destination_hash) {
