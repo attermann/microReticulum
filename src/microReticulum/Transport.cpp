@@ -529,31 +529,25 @@ DestinationEntry empty_destination_entry;
 	}
 }
 
-/*static*/ void Transport::jobs() {
-	//TRACE("Transport::jobs()");
-
-	std::vector<Packet> outgoing;
+/*static*/ void Transport::stamp_tick(uint64_t budget_ms) {
+	// Background proof-of-work stamp generation and its announce/link-key
+	// emission, pumped on every Reticulum::loop tick (Python mines stamps
+	// on worker threads; the loop-pumped port budgets the work per tick
+	// instead — jobs() runs far too rarely for a stamp to ever finish).
+	if (_jobs_locked) {
+		return;
+	}
+	if (_stamp_jobs.empty()) {
+		return;
+	}
 	std::vector<StampJob> stamps_ready;
-	std::map<Bytes, Interface> path_requests;	// destination_hash -> blocked_interface ({NONE} = no interface to avoid)
-	// Links whose resource watchdogs must be pumped. Ticking may send
-	// packets (e.g. resource advertisement retries) through
-	// Transport::outbound(), which spins while _jobs_running is set, so the
-	// tick must happen after _jobs_running is cleared (same as `outgoing`).
-	// Ticking inside the jobs section deadlocks the single-threaded loop
-	// until the hardware watchdog resets the device.
-	std::vector<Link> links_to_tick;
-	int count;
-	_jobs_running = true;
-
 	try {
-		if (!_jobs_locked) {
-
 			// Process background proof-of-work stamp generation with a
 			// bounded time budget per tick so the jobs loop stays
 			// responsive
 			try {
 				if (!_stamp_jobs.empty()) {
-					uint64_t deadline = OS::ltime() + Type::Transport::STAMP_BUDGET;
+					uint64_t deadline = OS::ltime() + (budget_ms ? budget_ms : Type::Transport::STAMP_BUDGET);
 					std::function<bool()> should_stop = [deadline]() { return OS::ltime() > deadline; };
 					for (auto iter = _stamp_jobs.begin(); iter != _stamp_jobs.end(); ) {
 						StampJob& job = *iter;
@@ -594,6 +588,84 @@ DestinationEntry empty_destination_entry;
 			catch (const std::exception& e) {
 				ERRORF("jobs: failed to process stamp jobs: %s", e.what());
 			}
+
+	}
+	catch (const std::bad_alloc&) {
+		ERROR("jobs: bad_alloc - out of memory mining stamps");
+	}
+	catch (const std::exception& e) {
+		ERRORF("jobs: failed to process stamp jobs: %s", e.what());
+	}
+
+	// Emit announces for completed destination stamps
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::ANNOUNCE) continue;
+		auto pend_iter = _pending_announces.find(job._destination_hash);
+		auto dest_iter = _destinations.find(job._destination_hash);
+		if (dest_iter != _destinations.end()) {
+			Destination& destination = (*dest_iter).second;
+			destination.set_stamp(job._stamp, job._value);
+			if (pend_iter != _pending_announces.end()) {
+				const PendingAnnounce& pending = (*pend_iter).second;
+				DEBUGF("Emitting queued announce for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+				destination.announce(pending._app_data, pending._path_response, pending._attached_interface, pending._tag);
+			}
+		}
+		if (pend_iter != _pending_announces.end()) {
+			_pending_announces.erase(pend_iter);
+		}
+	}
+
+	// Cache completed path request stamps and re-dispatch the
+	// deferred path requests
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::PATH_REQUEST) continue;
+		_pr_stamp_cache[job._material] = job._stamp;
+		while (_pr_stamp_cache.size() > PR_STAMP_CACHE_MAX) {
+			_pr_stamp_cache.erase(_pr_stamp_cache.begin());
+		}
+		auto pend_iter = _pending_prs.find(job._material);
+		if (pend_iter != _pending_prs.end()) {
+			PendingPR pending = (*pend_iter).second;
+			_pending_prs.erase(pend_iter);
+			DEBUGF("Dispatching path request for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+			request_path(job._destination_hash, pending._on_interface, pending._tag, pending._recursive);
+		}
+	}
+
+	// Complete deferred link requests with their stamped keys
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::LINK_KEY) continue;
+		DEBUGF("Stamps ready for link request to %s (%lu key generations)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+		Link link = job._link;
+		if (link.set_stamped_keys(job._prv, job._pub)) {
+			link.initiate();
+		}
+		else {
+			link.stamp_failed();
+		}
+	}
+
+}
+
+/*static*/ void Transport::jobs() {
+	//TRACE("Transport::jobs()");
+
+	std::vector<Packet> outgoing;
+	std::vector<StampJob> stamps_ready;
+	std::map<Bytes, Interface> path_requests;	// destination_hash -> blocked_interface ({NONE} = no interface to avoid)
+	// Links whose resource watchdogs must be pumped. Ticking may send
+	// packets (e.g. resource advertisement retries) through
+	// Transport::outbound(), which spins while _jobs_running is set, so the
+	// tick must happen after _jobs_running is cleared (same as `outgoing`).
+	// Ticking inside the jobs section deadlocks the single-threaded loop
+	// until the hardware watchdog resets the device.
+	std::vector<Link> links_to_tick;
+	int count;
+	_jobs_running = true;
+
+	try {
+		if (!_jobs_locked) {
 
 			// Process active and pending link lists
 			if (OS::time() > (_links_last_checked + _links_check_interval)) {
@@ -1153,55 +1225,6 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 	}
 
 	_jobs_running = false;
-
-	// Emit announces for completed destination stamps
-	for (const StampJob& job : stamps_ready) {
-		if (job._type != StampJobType::ANNOUNCE) continue;
-		auto pend_iter = _pending_announces.find(job._destination_hash);
-		auto dest_iter = _destinations.find(job._destination_hash);
-		if (dest_iter != _destinations.end()) {
-			Destination& destination = (*dest_iter).second;
-			destination.set_stamp(job._stamp, job._value);
-			if (pend_iter != _pending_announces.end()) {
-				const PendingAnnounce& pending = (*pend_iter).second;
-				DEBUGF("Emitting queued announce for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
-				destination.announce(pending._app_data, pending._path_response, pending._attached_interface, pending._tag);
-			}
-		}
-		if (pend_iter != _pending_announces.end()) {
-			_pending_announces.erase(pend_iter);
-		}
-	}
-
-	// Cache completed path request stamps and re-dispatch the
-	// deferred path requests
-	for (const StampJob& job : stamps_ready) {
-		if (job._type != StampJobType::PATH_REQUEST) continue;
-		_pr_stamp_cache[job._material] = job._stamp;
-		while (_pr_stamp_cache.size() > PR_STAMP_CACHE_MAX) {
-			_pr_stamp_cache.erase(_pr_stamp_cache.begin());
-		}
-		auto pend_iter = _pending_prs.find(job._material);
-		if (pend_iter != _pending_prs.end()) {
-			PendingPR pending = (*pend_iter).second;
-			_pending_prs.erase(pend_iter);
-			DEBUGF("Dispatching path request for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
-			request_path(job._destination_hash, pending._on_interface, pending._tag, pending._recursive);
-		}
-	}
-
-	// Complete deferred link requests with their stamped keys
-	for (const StampJob& job : stamps_ready) {
-		if (job._type != StampJobType::LINK_KEY) continue;
-		DEBUGF("Stamps ready for link request to %s (%lu key generations)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
-		Link link = job._link;
-		if (link.set_stamped_keys(job._prv, job._pub)) {
-			link.initiate();
-		}
-		else {
-			link.stamp_failed();
-		}
-	}
 
 	// Pump resource watchdogs outside the jobs section (see links_to_tick)
 	for (auto& link : links_to_tick) {

@@ -217,6 +217,16 @@ Link::Link(const Destination& destination /*= {Type::NONE}*/, Callbacks::establi
 			MEM("Link object created");
 			return;
 		}
+		// the callbacks are part of the constructor contract regardless of
+		// deferral: the link initiates later (once the stamped keys are
+		// mined), and without them the initiator never learns that its link
+		// established
+		if (established_callback) {
+			set_link_established_callback(established_callback);
+		}
+		if (closed_callback) {
+			set_link_closed_callback(closed_callback);
+		}
 		DEBUGF("Deferred link request key generation for %s until stamp is mined", _object->_destination.toString().c_str());
 		MEM("Link object created");
 		return;

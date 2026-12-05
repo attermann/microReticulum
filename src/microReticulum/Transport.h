@@ -363,6 +363,8 @@ namespace RNS {
 		static void start(const Reticulum& reticulum_instance);
 		static void loop();
 		static void jobs();
+		// stamp generation + ready-stamp emission, pumped every loop tick
+		static void stamp_tick(uint64_t budget_ms = 0);
 
 		// Queues a destination announce stamp for background
 		// generation. When the stamp is ready, the pending announce is
