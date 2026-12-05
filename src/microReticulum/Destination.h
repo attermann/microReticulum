@@ -20,8 +20,11 @@
 #include "Identity.h"
 #include "Bytes.h"
 #include "Type.h"
+#include "Cryptography/Stamps.h"
 
 #include <memory>
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -161,6 +164,42 @@ namespace RNS {
 		inline void accepts_links(bool accepts) { assert(_object); _object->_accept_link_requests = accepts; }
 		inline bool accepts_links() { assert(_object); return _object->_accept_link_requests; }
 
+		// Sets the target stamp value for announces emitted by this
+		// destination. Values are clamped to the global stamp cost cap
+		// and never below the configured default target value.
+		void set_stamp_value(double value);
+		double target_stamp_value() const;
+
+		// Sets the required link establishment stamp cost announced for
+		// this destination. Set to 0 to disable. Values are clamped to
+		// the global link cost cap.
+		void set_link_cost(double cost);
+		// Returns the link request stamp cost announced for this
+		// destination. If no destination-specific cost has been set,
+		// the default link request cost is returned.
+		double link_cost();
+
+		// The material that announce stamps for this destination are
+		// mined against
+		inline Bytes stamp_material() const {
+			assert(_object);
+			return _object->_hash + _object->_identity.get_public_key() + _object->_name_hash;
+		}
+		inline Bytes name_hash() const { assert(_object); return _object->_name_hash; }
+
+		// Proof-of-work stamp accessors. The stamp is mined by the
+		// Transport stamp worker and reused for every announce.
+		inline Bytes stamp() { assert(_object); return _object->_stamp; }
+		inline double stamp_value() { assert(_object); return _object->_stamp_value; }
+		inline void set_stamp(const Bytes& stamp, double value) {
+			assert(_object);
+			_object->_stamp = stamp;
+			_object->_stamp_value = value;
+			_object->_stamp_job_queued = false;
+		}
+		inline bool stamp_job_queued() { assert(_object); return _object->_stamp_job_queued; }
+		inline void stamp_job_queued(bool queued) { assert(_object); _object->_stamp_job_queued = queued; }
+
 		/*
 			Registers a function to be called when a link has been established to
 			this destination.
@@ -282,6 +321,15 @@ namespace RNS {
 
 			std::map<Bytes, PathResponse> _path_responses;
 			std::set<Link> _links;
+
+			// Proof-of-work stamp for announces emitted by this
+			// destination. Mined once at the emission target and
+			// reused until the destination is destroyed.
+			Bytes _stamp;
+			double _stamp_value = 0;
+			double _target_value = 0;
+			double _link_cost = -1;
+			bool _stamp_job_queued = false;
 
 			Identity _identity;
 			std::string _name;

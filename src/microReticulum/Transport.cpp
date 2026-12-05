@@ -23,6 +23,7 @@
 #include "Log.h"
 #include "Cryptography/Random.h"
 #include "Cryptography/HKDF.h"
+#include "Cryptography/Stamps.h"
 #include "Utilities/OS.h"
 #include "Utilities/Persistence.h"
 
@@ -137,6 +138,17 @@ using namespace RNS::Persistence;
 /*static*/ std::set<std::reference_wrapper<const Interface>, std::less<const Interface>> Transport::_local_client_interfaces;
 
 /*static*/ std::map<Bytes, const Interface> Transport::_pending_local_path_requests;
+
+// Maximum number of concurrently queued proof-of-work stamp jobs
+static const size_t STAMP_JOBS_MAX = 16;
+
+/*static*/ std::vector<Transport::StampJob> Transport::_stamp_jobs;
+/*static*/ std::map<Bytes, Transport::PendingAnnounce> Transport::_pending_announces;
+/*static*/ double Transport::_stamp_destination_value = Type::Transport::DESTINATION_VALUE;
+/*static*/ double Transport::_stamp_pr_value = Type::Transport::PR_VALUE;
+/*static*/ double Transport::_stamp_lr_cost = Type::Transport::LR_COST;
+/*static*/ double Transport::_stamp_destination_cost = Type::Transport::DESTINATION_COST;
+/*static*/ double Transport::_stamp_pr_cost = Type::Transport::PR_COST;
 
 // CBA
 /*static*/ std::map<Bytes, Transport::PacketEntry> Transport::_packet_table;
@@ -501,6 +513,7 @@ DestinationEntry empty_destination_entry;
 	//TRACE("Transport::jobs()");
 
 	std::vector<Packet> outgoing;
+	std::vector<StampJob> stamps_ready;
 	std::map<Bytes, Interface> path_requests;	// destination_hash -> blocked_interface ({NONE} = no interface to avoid)
 	// Links whose resource watchdogs must be pumped. Ticking may send
 	// packets (e.g. resource advertisement retries) through
@@ -514,6 +527,38 @@ DestinationEntry empty_destination_entry;
 
 	try {
 		if (!_jobs_locked) {
+
+			// Process background proof-of-work stamp generation with a
+			// bounded time budget per tick so the jobs loop stays
+			// responsive
+			try {
+				if (!_stamp_jobs.empty()) {
+					uint64_t deadline = OS::ltime() + Type::Transport::STAMP_BUDGET;
+					std::function<bool()> should_stop = [deadline]() { return OS::ltime() > deadline; };
+					for (auto iter = _stamp_jobs.begin(); iter != _stamp_jobs.end(); ) {
+						StampJob& job = *iter;
+						bool found = false;
+						if (job._key_mode) {
+							found = Cryptography::Stamps::mine_stamped_key(job._material, job._cost, should_stop, job._prv, job._pub, job._value, job._rounds);
+						}
+						else {
+							found = Cryptography::Stamps::mine_stamp(Cryptography::Stamps::stamp_workblock(job._material), job._cost, job._size, should_stop, job._stamp, job._value, job._rounds);
+						}
+						if (found) {
+							stamps_ready.push_back(job);
+							iter = _stamp_jobs.erase(iter);
+							continue;
+						}
+						++iter;
+					}
+				}
+			}
+			catch (const std::bad_alloc&) {
+				ERROR("jobs: bad_alloc - out of memory mining stamps");
+			}
+			catch (const std::exception& e) {
+				ERRORF("jobs: failed to process stamp jobs: %s", e.what());
+			}
 
 			// Process active and pending link lists
 			if (OS::time() > (_links_last_checked + _links_check_interval)) {
@@ -1074,6 +1119,25 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 
 	_jobs_running = false;
 
+	// Emit announces for completed destination stamps
+	for (const StampJob& job : stamps_ready) {
+		if (job._type != StampJobType::ANNOUNCE) continue;
+		auto pend_iter = _pending_announces.find(job._destination_hash);
+		auto dest_iter = _destinations.find(job._destination_hash);
+		if (dest_iter != _destinations.end()) {
+			Destination& destination = (*dest_iter).second;
+			destination.set_stamp(job._stamp, job._value);
+			if (pend_iter != _pending_announces.end()) {
+				const PendingAnnounce& pending = (*pend_iter).second;
+				DEBUGF("Emitting queued announce for %s after stamp generation (%lu rounds)", job._destination_hash.toHex().c_str(), (unsigned long)job._rounds);
+				destination.announce(pending._app_data, pending._path_response, pending._attached_interface, pending._tag);
+			}
+		}
+		if (pend_iter != _pending_announces.end()) {
+			_pending_announces.erase(pend_iter);
+		}
+	}
+
 	// Pump resource watchdogs outside the jobs section (see links_to_tick)
 	for (auto& link : links_to_tick) {
 		if (link.status() != Type::Link::CLOSED) {
@@ -1126,6 +1190,51 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 			ERRORF("Error while sending management announces: %s", e.what());
 		}
 	}
+}
+
+/*static*/ void Transport::set_stamp_values(double destination_value, double pr_value, double lr_cost, double destination_cost, double pr_cost) {
+	_stamp_destination_value = std::max(0.0, std::min(destination_value, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_pr_value = std::max(0.0, std::min(pr_value, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_lr_cost = std::max(0.0, std::min(lr_cost, (double)Cryptography::Stamps::LINK_COST_CAP));
+	_stamp_destination_cost = std::max(0.0, std::min(destination_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+	_stamp_pr_cost = std::max(0.0, std::min(pr_cost, (double)Cryptography::Stamps::STAMP_COST_CAP));
+}
+
+/*static*/ bool Transport::queue_destination_stamp(const Destination& destination, const Bytes& app_data, bool path_response, const Interface& attached_interface, const Bytes& tag) {
+	TRACE("Transport::queue_destination_stamp");
+	if (_stamp_jobs.size() >= STAMP_JOBS_MAX) {
+		WARNINGF("Stamp job queue full, dropping announce for %s", destination.hash().toHex().c_str());
+		return false;
+	}
+
+	Bytes material = destination.stamp_material();
+	if (std::any_of(_stamp_jobs.begin(), _stamp_jobs.end(), [&material](const StampJob& job) { return job._material == material; })) {
+		TRACEF("Stamp generation already queued for %s", destination.hash().toHex().c_str());
+		return true;
+	}
+
+	StampJob job;
+	job._type = StampJobType::ANNOUNCE;
+	job._destination_hash = destination.hash();
+	job._material = material;
+	job._cost = destination.target_stamp_value();
+	job._size = Type::Identity::STAMPLENGTH;
+	_stamp_jobs.push_back(job);
+
+	// Store the announce parameters for emission once the stamp is
+	// ready. Only the first queued announce is emitted, matching the
+	// reference behavior of dropping duplicate queue entries.
+	if (_pending_announces.find(destination.hash()) == _pending_announces.end()) {
+		PendingAnnounce pending;
+		pending._app_data = app_data;
+		pending._path_response = path_response;
+		pending._attached_interface = attached_interface;
+		pending._tag = tag;
+		_pending_announces[destination.hash()] = pending;
+	}
+
+	DEBUGF("Queued stamp generation with cost %f for destination %s", job._cost, destination.hash().toHex().c_str());
+	return true;
 }
 
 // Interface access codes (Python RNS Transport.transmit/inbound; ported

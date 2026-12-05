@@ -113,9 +113,15 @@ namespace RNS {
 		void prove(const Packet& packet) const;
 
 		static const Identity from_file(const char* path);
-		static void remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data = {Bytes::NONE});
+		static void remember(const Bytes& packet_hash, const Bytes& destination_hash, const Bytes& public_key, const Bytes& app_data = {Bytes::NONE}, double stamp_value = 0, double lr_cost = -1);
 		static Identity recall(const Bytes& destination_hash);
 		static Bytes recall_app_data(const Bytes& destination_hash);
+		// Recall the stamp value of the last-heard announce for a
+		// destination, or a negative value if the destination is unknown
+		static double recall_stamp_value(const Bytes& destination_hash);
+		// Recall the link request stamp cost announced by a destination,
+		// or NaN if the destination is unknown or announced no cost
+		static double recall_link_cost(const Bytes& destination_hash);
 
 		/*
 		Get a SHA-256 hash of passed data.

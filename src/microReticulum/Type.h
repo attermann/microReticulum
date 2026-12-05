@@ -253,6 +253,16 @@ namespace RNS { namespace Type {
 		static const uint16_t DERIVED_KEY_LENGTH        = 512/8;
 		static const uint16_t DERIVED_KEY_LENGTH_LEGACY = 256/8;
 
+		// Stamp extension payload constants. The stamp extension is
+		// appended to the announce app_data and carries a detached
+		// proof-of-work stamp for the announce along with the link
+		// request cost required by the destination.
+		static const uint8_t STAMPLENGTH      = 14;   // In bytes
+		static const uint8_t EXTHEADERLENGTH  = 2;    // In bytes
+		static const uint8_t LRCOSTLENGTH     = 2;    // In bytes
+		static const uint8_t EXTPAYLOADLENGTH = EXTHEADERLENGTH + STAMPLENGTH + LRCOSTLENGTH;
+		static const uint8_t EXTPAYLOADMARKER = 0xC1; // Never used at msgpack object boundaries
+
 	}
 
 	namespace Destination {
@@ -518,6 +528,65 @@ namespace RNS { namespace Type {
 		static constexpr const float PATH_REQUEST_RG        = 1.5;         // Extra grace time on roaming-mode interfaces, gives better-connected peers a chance to answer first
 		static const uint8_t PATH_REQUEST_RW      = 2;            // Path request random window
 		static const uint8_t PATH_REQUEST_MI      = 20;           // Minimum interval in seconds for automated path requests
+
+#ifndef RNS_STAMPS_ENABLED
+#define RNS_STAMPS_ENABLED 1
+#endif
+#ifndef RNS_STAMPS_ENFORCED
+#define RNS_STAMPS_ENFORCED 1
+#endif
+#ifndef RNS_LR_STAMPS_ENFORCED
+#define RNS_LR_STAMPS_ENFORCED 1
+#endif
+#ifndef RNS_STAMP_DESTINATIONS
+#define RNS_STAMP_DESTINATIONS 1
+#endif
+#ifndef RNS_STAMP_PRS
+#define RNS_STAMP_PRS 1
+#endif
+#ifndef RNS_STAMP_LRS
+#define RNS_STAMP_LRS 1
+#endif
+#ifndef RNS_ALWAYS_STAMP_LRS
+#define RNS_ALWAYS_STAMP_LRS 1
+#endif
+#ifndef RNS_DESTINATION_COST
+#define RNS_DESTINATION_COST 23.5
+#endif
+#ifndef RNS_DESTINATION_VALUE
+#define RNS_DESTINATION_VALUE 25.0
+#endif
+#ifndef RNS_PR_COST
+#define RNS_PR_COST 15.8
+#endif
+#ifndef RNS_PR_VALUE
+#define RNS_PR_VALUE 15.8
+#endif
+#ifndef RNS_LR_COST
+#define RNS_LR_COST 12.5
+#endif
+#ifndef RNS_STAMP_BUDGET
+#define RNS_STAMP_BUDGET 50
+#endif
+
+		// Stamp verification and generation configuration, matching
+		// the RNS.Transport stamp defaults introduced in RNS 1.6.0
+		// and enabled by default in RNS 1.6.2.
+		static const bool STAMPS_ENABLED      = RNS_STAMPS_ENABLED;      // Whether to check for and validate stamps on announces and path requests
+		static const bool STAMPS_ENFORCED     = RNS_STAMPS_ENFORCED;     // Whether to enforce stamp requirements
+		static const bool LR_STAMPS_ENFORCED  = RNS_LR_STAMPS_ENFORCED;  // Whether to enforce link request stamp requirements
+		static const bool STAMP_DESTINATIONS  = RNS_STAMP_DESTINATIONS;  // Whether to stamp destination announces emitted from this instance
+		static const bool STAMP_PRS           = RNS_STAMP_PRS;           // Whether to stamp path requests emitted from this instance
+		static const bool STAMP_LRS           = RNS_STAMP_LRS;           // Whether to stamp link requests emitted from this instance
+		static const bool ALWAYS_STAMP_LRS    = RNS_ALWAYS_STAMP_LRS;    // Whether to stamp link requests even when no link cost is announced
+		static constexpr const double DESTINATION_COST  = RNS_DESTINATION_COST;   // Default required announce cost if no specifics configured or determined
+		static constexpr const double DESTINATION_VALUE = RNS_DESTINATION_VALUE;  // Default target stamp value for emitted announces
+		static constexpr const double PR_COST            = RNS_PR_COST;            // Default required path request cost if no specifics configured or determined
+		static constexpr const double PR_VALUE           = RNS_PR_VALUE;           // Default target stamp value for emitted path requests
+		static constexpr const double LR_COST            = RNS_LR_COST;            // Default required link request cost if not explicitly announced or configured
+		static constexpr const double LINK_STAMP_TIMEOUT = 15;                     // Default link request stamp generation timeout
+		static constexpr const double PR_STAMP_TIMEOUT   = 15;                     // Default path request stamp generation timeout
+		static const uint16_t STAMP_BUDGET = RNS_STAMP_BUDGET;           // Maximum time in milliseconds spent mining stamps per jobs() tick
 
 #if RNS_NEIGHBOR_PROBING
 		// DIVERGENCE: tunables for passive neighbor-liveness inference

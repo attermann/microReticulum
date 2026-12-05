@@ -92,6 +92,10 @@ void initRNS() {
 		RNS::Transport::max_pr_tags(32);
 		RNS::Identity::known_destinations_maxsize(50);
 
+		// Lower stamp costs so the proof-of-work mining in this test is
+		// fast; emission and enforcement stay consistent
+		RNS::Transport::set_stamp_values(10.0, 10.0, 6.0, 8.0, 8.0);
+
 		microStore::FileSystem filesystem{microStore::Adapters::UniversalFileSystem()};
 		filesystem.init();
 		RNS::Utilities::OS::register_filesystem(filesystem);
