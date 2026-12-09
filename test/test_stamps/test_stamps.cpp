@@ -157,6 +157,17 @@ void testMineStampedKey() {
 	// The mined keypair must be loadable and derive the stamped public key
 	Cryptography::X25519PrivateKey::Ptr key = Cryptography::X25519PrivateKey::from_private_bytes(prv);
 	TEST_ASSERT_TRUE(pub == key->public_key()->public_bytes());
+	// The returned private bytes must already be RFC 7748-clamped: key
+	// reconstruction paths that clamp on load must derive the same public
+	// key the stamp was mined for
+	uint8_t scalar[32];
+	memcpy(scalar, prv.data(), 32);
+	scalar[0] &= 0xF8;
+	scalar[31] = (scalar[31] & 0x7F) | 0x40;
+	Bytes clamped(scalar, 32);
+	TEST_ASSERT_TRUE(clamped == prv);
+	Cryptography::X25519PrivateKey::Ptr clamped_key = Cryptography::X25519PrivateKey::from_private_bytes(clamped);
+	TEST_ASSERT_TRUE(pub == clamped_key->public_key()->public_bytes());
 }
 
 void testAbort() {
