@@ -123,7 +123,10 @@ int main() {
 	printf("[cpp] announced own destination %s\n",
 	       local_destination.hash().toHex().c_str());
 
-	const double TIMEOUT_S = 30.0;
+	// Mining a full-cost announce stamp in duty-cycled slices routinely
+	// takes over 30 s (observed 52–81 s on native x86), so allow enough
+	// time for the stamp before giving up.
+	const double TIMEOUT_S = 180.0;
 	const double start = RNS::Utilities::OS::time();
 	double last_re_announce = start;
 
