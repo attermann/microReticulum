@@ -218,8 +218,10 @@ void testReticulum() {
 	destination.announce(RNS::bytesFromString("test"));
 
 	// The first announce is queued for background stamp generation.
-	// Pump the Transport jobs loop until the announce is emitted.
+	// Pump the Transport jobs loop and the stamp-mining tick until the
+	// announce is emitted (mining runs in stamp_tick, not in jobs()).
 	for (int i = 0; i < 1000 && OutInterface::last_announce.size() == 0; ++i) {
+		RNS::Transport::stamp_tick(0);
 		RNS::Transport::jobs();
 		RNS::Utilities::OS::sleep(0.01);
 	}
