@@ -144,7 +144,7 @@ using namespace RNS::Persistence;
 /*static*/ uint16_t Transport::_LOCAL_CLIENT_CACHE_MAXSIZE = 512;
 
 /*static*/ double Transport::_start_time				= 0.0;
-/*static*/ bool Transport::_jobs_locked					= false;
+/*static*/ uint8_t Transport::_jobs_locked				= 0;
 /*static*/ bool Transport::_jobs_running				= false;
 /*static*/ float Transport::_job_interval				= 0.250;
 /*static*/ double Transport::_jobs_last_run				= 0.0;
@@ -1236,7 +1236,7 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		//TRACE("Transport::outbound: sleeping...");
 		OS::sleep(0.0005);
 	}
-	_jobs_locked = true;
+	JobsLock jobs_lock;
 
 	bool sent = false;
 	double outbound_time = OS::time();
@@ -1584,7 +1584,6 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		cache_packet(packet);
 	}
 
-	_jobs_locked = false;
 	return sent;
 }
 
@@ -1796,7 +1795,7 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
 		return;
 	}
 
-	_jobs_locked = true;
+	JobsLock jobs_lock;
 
 	Packet packet(Destination(Type::NONE), raw);
 	if (!packet.unpack()) {
@@ -3050,8 +3049,6 @@ TRACEF("path_announce_emitted=%lu", path_announce_emitted);
 			}
 		}
 	}
-
-	_jobs_locked = false;
 }
 
 /*static*/ void Transport::synthesize_tunnel(const Interface& interface) {

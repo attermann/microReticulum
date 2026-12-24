@@ -634,7 +634,14 @@ namespace RNS {
 		static uint16_t _LOCAL_CLIENT_CACHE_MAXSIZE;
 
 		static double _start_time;
-		static bool _jobs_locked;
+		// Number of inbound() and outbound() calls in progress. They nest when
+		// an interface or callback receives a packet during a send.
+		static uint8_t _jobs_locked;
+		// Keeps jobs() out for the duration of one such call, however it ends.
+		struct JobsLock {
+			JobsLock() { ++_jobs_locked; }
+			~JobsLock() { --_jobs_locked; }
+		};
 		static bool _jobs_running;
 		static float _job_interval;
 		static double _jobs_last_run;
