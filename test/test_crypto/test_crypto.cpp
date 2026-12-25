@@ -6,6 +6,7 @@
 #include "microReticulum/Utilities/Crc.h"
 #include "microReticulum/Cryptography/HMAC.h"
 #include "microReticulum/Cryptography/PKCS7.h"
+#include "microReticulum/Cryptography/Random.h"
 
 #include <string.h>
 #include <vector>
@@ -19,6 +20,22 @@
 // Computes CRC-8/HITAG checksum
 // CBA Doesn't appear to support incremental checksum building
 extern uint8_t crypto_crc8(uint8_t tag, const void *data, unsigned size);
+
+// All four bytes are random, none is a copy of another
+void testRandomnum() {
+	bool distinct[4][4] = {};
+	for (int i = 0; i < 16; i++) {
+		uint32_t value = RNS::Cryptography::randomnum();
+		for (int a = 0; a < 4; a++) {
+			for (int b = 0; b < a; b++) {
+				if (uint8_t(value >> 8 * a) != uint8_t(value >> 8 * b)) distinct[a][b] = true;
+			}
+		}
+	}
+	for (int a = 0; a < 4; a++) {
+		for (int b = 0; b < a; b++) TEST_ASSERT_TRUE(distinct[a][b]);
+	}
+}
 
 void testHMAC() {
 
@@ -303,6 +320,7 @@ void tearDown(void) {
 
 int runUnityTests(void) {
     UNITY_BEGIN();
+	RUN_TEST(testRandomnum);
 	RUN_TEST(testHMAC);
 	RUN_TEST(testPKCS7);
 	RUN_TEST(testCrc8);
