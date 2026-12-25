@@ -463,6 +463,29 @@ void test_prioritize_interfaces() {
 	printf("test_prioritize_interfaces: END\n");
 }
 
+// The announce table is culled to its own limit, whatever the path table's is
+void test_announce_table_culled_to_own_limit() {
+	initRNS();
+
+	const uint16_t announce_maxsize = RNS::Transport::announce_table_maxsize();
+	const uint16_t path_maxsize = RNS::Transport::path_table_maxsize();
+	RNS::Transport::announce_table_maxsize(5);
+	RNS::Transport::path_table_maxsize(2);
+
+	for (int i = 0; i < 6; i++) {
+		RNS::Destination remote_dest(RNS::Identity(), RNS::Type::Destination::IN,
+			RNS::Type::Destination::SINGLE, "test", "cull");
+		RNS::Packet announce = remote_dest.announce({}, false, {RNS::Type::NONE}, {}, false);
+		announce.pack();
+		RNS::Transport::deregister_destination(remote_dest);
+		in_interface.handle_incoming(announce.raw());
+	}
+	TEST_ASSERT_EQUAL_UINT32(5, RNS::Transport::announce_table().size());
+
+	RNS::Transport::announce_table_maxsize(announce_maxsize);
+	RNS::Transport::path_table_maxsize(path_maxsize);
+}
+
 void test_incoming_announce_over_limit() {
 
 	printf("test_incoming_announce_over_limit: BEGIN\n");
@@ -816,6 +839,7 @@ int runUnityTests(void) {
 	//RUN_TEST(test_incoming_announce_limit);
 */
 	RUN_TEST(test_prioritize_interfaces);
+	RUN_TEST(test_announce_table_culled_to_own_limit);
 	RUN_TEST(test_incoming_announce_over_limit);
 
 	// Announce queue
