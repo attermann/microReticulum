@@ -799,7 +799,7 @@ void test_announce_queue_drains_without_a_bitrate() {
 class RequestorInterface : public QueueInterface {
 public:
 	// Bitrate and cap leave no wait between packets.
-	RequestorInterface() : QueueInterface(10000000, 1.0f, "RequestorInterface") {}
+	RequestorInterface(const char* name = "RequestorInterface") : QueueInterface(10000000, 1.0f, name) {}
 	virtual bool send_outgoing(const RNS::Bytes& data) {
 		// HEADER_2 packet: flags, hops, transport id, destination hash, context.
 		if (data.size() > 34 && data.mid(18, 16) == _hash) {
@@ -862,6 +862,50 @@ void test_path_response_while_announce_is_pending() {
 	printf("test_path_response_while_announce_is_pending: END\n");
 }
 
+// Two peers on different interfaces can request the same path before the first
+// response is sent. The second response holds the first, so both go out.
+void test_path_requests_from_two_interfaces() {
+
+	printf("test_path_requests_from_two_interfaces: BEGIN\n");
+
+	initRNS();
+
+	RNS::Identity remote_id(true);
+	RNS::Destination remote_dest(remote_id, RNS::Type::Destination::IN,
+		RNS::Type::Destination::SINGLE, "test", "two_requestors");
+	RNS::Packet announce_packet = remote_dest.announce("pending", false, {RNS::Type::NONE}, {RNS::Type::NONE}, false);
+	announce_packet.pack();
+	const RNS::Bytes hash = remote_dest.hash();
+
+	// Must deregister destination so that the ANNOUNCE appears to be from a remote node
+	RNS::Transport::deregister_destination(remote_dest);
+	in_interface.handle_incoming(announce_packet.raw());
+
+	RequestorInterface* impls[] = {new RequestorInterface("Requestor1"), new RequestorInterface("Requestor2")};
+	RNS::Interface requestors[] = {RNS::Interface(impls[0]), RNS::Interface(impls[1])};
+	for (int i = 0; i < 2; i++) {
+		impls[i]->_hash = hash;
+		// Access points get path responses but no ordinary announces.
+		requestors[i].mode(RNS::Type::Interface::MODE_ACCESS_POINT);
+		RNS::Transport::register_interface(requestors[i]);
+		RNS::Transport::path_request(hash, false, requestors[i]);
+	}
+
+	for (int i = 0; i < 50 && (impls[0]->_contexts.empty() || impls[1]->_contexts.empty()); i++) {
+		RNS::Utilities::OS::sleep(0.1);
+		test_reticulum.loop();
+	}
+	RNS::Transport::deregister_interface(requestors[0]);
+	RNS::Transport::deregister_interface(requestors[1]);
+
+	for (RequestorInterface* impl : impls) {
+		TEST_ASSERT_EQUAL_UINT32(1, impl->_contexts.size());
+		TEST_ASSERT_EQUAL_UINT8(RNS::Type::Packet::PATH_RESPONSE, impl->_contexts[0]);
+	}
+
+	printf("test_path_requests_from_two_interfaces: END\n");
+}
+
 int runUnityTests(void) {
 	UNITY_BEGIN();
 
@@ -898,6 +942,7 @@ int runUnityTests(void) {
 
 	// Path responses
 	RUN_TEST(test_path_response_while_announce_is_pending);
+	RUN_TEST(test_path_requests_from_two_interfaces);
 
 	//RUN_TEST(test_incoming_announce_stress);
 

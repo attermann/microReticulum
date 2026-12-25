@@ -4469,6 +4469,8 @@ TRACEF("announce_packet hops: %u", announce_packet.hops());
 				auto announce_iter = _announce_table.find(announce_packet.destination_hash());
 				if (announce_iter != _announce_table.end()) {
 					AnnounceEntry& held_entry = (*announce_iter).second;
+					//p Transport.held_announces[packet.destination_hash] = held_entry
+					_held_announces.erase(announce_packet.destination_hash());
 					// CBA ACCUMULATES
 					_held_announces.insert({announce_packet.destination_hash(), held_entry});
 				}
