@@ -790,6 +790,78 @@ void test_announce_queue_drains_without_a_bitrate() {
 	printf("test_announce_queue_drains_without_a_bitrate: END\n");
 }
 
+// ============================================================================
+// Path responses
+// ============================================================================
+
+// Records the context of every packet sent for one destination. Announces left
+// over from earlier tests can go out on the same interface.
+class RequestorInterface : public QueueInterface {
+public:
+	// Bitrate and cap leave no wait between packets.
+	RequestorInterface() : QueueInterface(10000000, 1.0f, "RequestorInterface") {}
+	virtual bool send_outgoing(const RNS::Bytes& data) {
+		// HEADER_2 packet: flags, hops, transport id, destination hash, context.
+		if (data.size() > 34 && data.mid(18, 16) == _hash) {
+			_contexts.push_back(data.data()[34]);
+		}
+		return true;
+	}
+public:
+	RNS::Bytes _hash;
+	std::vector<uint8_t> _contexts;
+};
+
+// A path request can arrive while the destination's own announce is still
+// waiting to be rebroadcast. The response has to go out first, and the announce
+// it displaced has to follow it.
+void test_path_response_while_announce_is_pending() {
+
+	printf("test_path_response_while_announce_is_pending: BEGIN\n");
+
+	initRNS();
+
+	RequestorInterface* impl = new RequestorInterface();
+	RNS::Interface requestor(impl);
+	RNS::Transport::register_interface(requestor);
+
+	RNS::Identity remote_id(true);
+	RNS::Destination remote_dest(remote_id, RNS::Type::Destination::IN,
+		RNS::Type::Destination::SINGLE, "test", "pending_announce");
+	RNS::Packet announce_packet = remote_dest.announce("pending", false, {RNS::Type::NONE}, {RNS::Type::NONE}, false);
+	announce_packet.pack();
+	const RNS::Bytes hash = remote_dest.hash();
+	impl->_hash = hash;
+
+	// Must deregister destination so that the ANNOUNCE appears to be from a remote node
+	RNS::Transport::deregister_destination(remote_dest);
+	in_interface.handle_incoming(announce_packet.raw());
+
+	auto pending = RNS::Transport::announce_table().find(hash);
+	TEST_ASSERT_TRUE(pending != RNS::Transport::announce_table().end());
+	TEST_ASSERT_FALSE(pending->second._block_rebroadcasts);
+
+	RNS::Transport::path_request(hash, false, requestor);
+
+	auto response = RNS::Transport::announce_table().find(hash);
+	TEST_ASSERT_TRUE(response != RNS::Transport::announce_table().end());
+	TEST_ASSERT_TRUE_MESSAGE(response->second._block_rebroadcasts, "Path response should replace the pending announce");
+	TEST_ASSERT_EQUAL_UINT32(1, RNS::Transport::held_announces().count(hash));
+
+	for (int i = 0; i < 30 && impl->_contexts.size() < 2; i++) {
+		RNS::Utilities::OS::sleep(0.1);
+		test_reticulum.loop();
+	}
+	RNS::Transport::deregister_interface(requestor);
+
+	TEST_ASSERT_EQUAL_UINT32(2, impl->_contexts.size());
+	TEST_ASSERT_EQUAL_UINT8(RNS::Type::Packet::PATH_RESPONSE, impl->_contexts[0]);
+	TEST_ASSERT_EQUAL_UINT8(RNS::Type::Packet::CONTEXT_NONE, impl->_contexts[1]);
+	TEST_ASSERT_EQUAL_UINT32(0, RNS::Transport::held_announces().count(hash));
+
+	printf("test_path_response_while_announce_is_pending: END\n");
+}
+
 int runUnityTests(void) {
 	UNITY_BEGIN();
 
@@ -823,6 +895,10 @@ int runUnityTests(void) {
 	RUN_TEST(test_announce_queue_drains_when_the_cap_allows);
 	RUN_TEST(test_stale_queued_announces_are_dropped);
 	RUN_TEST(test_announce_queue_drains_without_a_bitrate);
+
+	// Path responses
+	RUN_TEST(test_path_response_while_announce_is_pending);
+
 	//RUN_TEST(test_incoming_announce_stress);
 
 #if RNS_NEIGHBOR_PROBING
