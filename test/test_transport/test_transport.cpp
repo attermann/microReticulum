@@ -338,6 +338,60 @@ void test_interleaved_send_and_jobs() {
 	TEST_ASSERT_TRUE_MESSAGE(true, "Interleaved send/jobs did not crash");
 }
 
+// inbound() returns early when a packet does not unpack. jobs() must still run
+// afterwards, or no receipt, link or path ever times out again.
+void test_jobs_run_after_malformed_packet() {
+	initRNS();
+
+	RNS::Destination remote_dest(RNS::Identity(), RNS::Type::Destination::OUT,
+		RNS::Type::Destination::SINGLE, "test", "malformed");
+	RNS::Packet packet(remote_dest, RNS::Bytes("Expects no proof"));
+	packet.send();
+	RNS::PacketReceipt receipt = packet.receipt();
+	receipt.set_timeout(1);
+
+	const uint8_t malformed[10] = {0};
+	in_interface.handle_incoming(RNS::Bytes(malformed, sizeof(malformed)));
+
+	for (int i = 0; i < 5 && receipt.status() == RNS::Type::PacketReceipt::SENT; i++) {
+		RNS::Utilities::OS::sleep(0.5);
+		RNS::Transport::jobs();
+	}
+	TEST_ASSERT_EQUAL(RNS::Type::PacketReceipt::FAILED, receipt.status());
+}
+
+// A packet can arrive while another one is being sent. The end of that nested
+// call must not let jobs() run before the send is complete.
+static RNS::PacketReceipt nested_receipt({RNS::Type::NONE});
+static RNS::Type::PacketReceipt::Status nested_status;
+static void receive_during_transmit(const RNS::Bytes&, const RNS::Interface&) {
+	RNS::Transport::set_transmit_packet_callback(nullptr);
+	const uint8_t malformed[10] = {0};
+	in_interface.handle_incoming(RNS::Bytes(malformed, sizeof(malformed)));
+	RNS::Transport::jobs();
+	nested_status = nested_receipt.status();
+}
+
+void test_nested_receive_keeps_jobs_locked() {
+	initRNS();
+
+	RNS::Destination remote_dest(RNS::Identity(), RNS::Type::Destination::OUT,
+		RNS::Type::Destination::SINGLE, "test", "nested");
+	nested_receipt = RNS::Packet(remote_dest, RNS::Bytes("Expects no proof")).receipt_send();
+	nested_receipt.set_timeout(1);
+	RNS::Utilities::OS::sleep(1.1);
+
+	nested_status = RNS::Type::PacketReceipt::CULLED;
+	RNS::Transport::set_transmit_packet_callback(receive_during_transmit);
+	RNS::Packet(remote_dest, RNS::Bytes("Outer")).send();
+	RNS::Transport::set_transmit_packet_callback(nullptr);
+	TEST_ASSERT_EQUAL(RNS::Type::PacketReceipt::SENT, nested_status);
+
+	RNS::Transport::jobs();
+	TEST_ASSERT_EQUAL(RNS::Type::PacketReceipt::FAILED, nested_receipt.status());
+	nested_receipt = {RNS::Type::NONE};
+}
+
 // ============================================================================
 // Identity/Destination lifecycle tests
 // ============================================================================
@@ -815,6 +869,9 @@ int runUnityTests(void) {
 
 	//RUN_TEST(test_incoming_announce_limit);
 */
+	RUN_TEST(test_jobs_run_after_malformed_packet);
+	RUN_TEST(test_nested_receive_keeps_jobs_locked);
+
 	RUN_TEST(test_prioritize_interfaces);
 	RUN_TEST(test_incoming_announce_over_limit);
 
