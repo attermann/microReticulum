@@ -601,6 +601,7 @@ DestinationEntry empty_destination_entry;
 			// Process announces needing retransmission
 			if (OS::time() > (_announces_last_checked + _announces_check_interval)) {
 				std::vector<Bytes> completed_announces;
+				std::vector<Bytes> sent_announces;
 				for (auto& [destination_hash, announce_entry] : _announce_table) {
 					if (announce_entry._retries > 0 && announce_entry._retries >= Type::Transport::LOCAL_REBROADCASTS_MAX) {
 						TRACEF("Completed announce processing for %s, local rebroadcast limit reached", destination_hash.toHex().c_str());
@@ -660,29 +661,7 @@ TRACEF("announce_destination: %s", announce_destination.hash().toHex().c_str());
 								}
 
 								outgoing.push_back(new_packet);
-
-								// This handles an edge case where a peer sends a past
-								// request for a destination just after an announce for
-								// said destination has arrived, but before it has been
-								// rebroadcast locally. In such a case the actual announce
-								// is temporarily held, and then reinserted when the path
-								// request has been served to the peer.
-								//p if destination_hash in Transport.held_announces:
-								auto iter =_held_announces.find(destination_hash);
-								if (iter != _held_announces.end()) {
-									//p held_entry = Transport.held_announces.pop(destination_hash)
-									auto held_entry = (*iter).second;
-									_held_announces.erase(iter);
-									//p Transport.announce_table[destination_hash] = held_entry
-									//_announce_table[destination_hash] = held_entry;
-									//_announce_table.insert_or_assign({destination_hash, held_entry});
-									_announce_table.erase(destination_hash);
-									// CBA ACCUMULATES
-									_announce_table.insert({destination_hash, held_entry});
-									DEBUG("Reinserting held announce into table");
-									// CBA IMMEDIATE CULL
-									cull_announce_table();
-								}
+								sent_announces.push_back(destination_hash);
 							}
 						}
 					}
@@ -690,6 +669,32 @@ TRACEF("announce_destination: %s", announce_destination.hash().toHex().c_str());
 
 				for (const auto& destination_hash : completed_announces) {
 					_announce_table.erase(destination_hash);
+				}
+
+				// This handles an edge case where a peer sends a past
+				// request for a destination just after an announce for
+				// said destination has arrived, but before it has been
+				// rebroadcast locally. In such a case the actual announce
+				// is temporarily held, and then reinserted when the path
+				// request has been served to the peer.
+				// CBA since modifying of collection while iterating is forbidden
+				for (const auto& destination_hash : sent_announces) {
+					//p if destination_hash in Transport.held_announces:
+					auto iter =_held_announces.find(destination_hash);
+					if (iter != _held_announces.end()) {
+						//p held_entry = Transport.held_announces.pop(destination_hash)
+						auto held_entry = (*iter).second;
+						_held_announces.erase(iter);
+						//p Transport.announce_table[destination_hash] = held_entry
+						//_announce_table[destination_hash] = held_entry;
+						//_announce_table.insert_or_assign({destination_hash, held_entry});
+						_announce_table.erase(destination_hash);
+						// CBA ACCUMULATES
+						_announce_table.insert({destination_hash, held_entry});
+						DEBUG("Reinserting held announce into table");
+						// CBA IMMEDIATE CULL
+						cull_announce_table();
+					}
 				}
 
 				_announces_last_checked = OS::time();
@@ -4464,6 +4469,8 @@ TRACEF("announce_packet hops: %u", announce_packet.hops());
 				auto announce_iter = _announce_table.find(announce_packet.destination_hash());
 				if (announce_iter != _announce_table.end()) {
 					AnnounceEntry& held_entry = (*announce_iter).second;
+					//p Transport.held_announces[packet.destination_hash] = held_entry
+					_held_announces.erase(announce_packet.destination_hash());
 					// CBA ACCUMULATES
 					_held_announces.insert({announce_packet.destination_hash(), held_entry});
 				}
@@ -4493,6 +4500,9 @@ TRACEF("announce_packet hops: %u", announce_packet.hops());
 					block_rebroadcasts,
 					attached_interface
 				);
+				//p Transport.announce_table[packet.destination_hash] = [...]
+				// insert() does not replace an existing entry, so erase it first
+				_announce_table.erase(announce_packet.destination_hash());
 				// CBA ACCUMULATES
 				_announce_table.insert({announce_packet.destination_hash(), announce_entry});
 				// CBA IMMEDIATE CULL

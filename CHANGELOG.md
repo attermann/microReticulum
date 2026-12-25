@@ -6,6 +6,13 @@
 
 * Added an optional packet-carrying `AnnounceHandler::received_announce(destination_hash, announced_identity, app_data, packet)` overload, giving handlers the receiving interface, hop count and signal quality of the announce. Its default forwards to the existing three-argument callback, so existing handlers are unchanged.
 
+## Fixed
+
+### Transport
+
+* Fixed path requests going unanswered while the destination's own announce was still waiting to be rebroadcast.
+* Fixed a use-after-free in `Transport::jobs()` when that held announce was put back into the announce table.
+
 # microReticulum v0.5.1
 
 ## Changed
