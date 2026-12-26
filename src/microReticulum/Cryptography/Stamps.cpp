@@ -20,9 +20,11 @@
 #include "X25519.h"
 
 #include <Curve25519.h>
+#include <SHA256.h>
 
 #include <math.h>
 #include <string.h>
+#include <vector>
 
 // The fixed-point stamp target mantissa table.
 //
@@ -298,15 +300,33 @@ namespace {
 	Bytes target = target_from_cost(cost);
 	// A target exceeding 256 bits accepts every digest
 	bool always_valid = (target.data()[0] != 0);
+	const uint8_t* limit = target.data() + 1;
+
+	// The workblock is the same for every trial, so hash it once and copy
+	// the state. For announces that leaves one SHA-256 block per trial.
+	SHA256 prefix;
+	prefix.update(workblock.data(), workblock.size());
+	SHA256 trial;
+	uint8_t digest[32];
+
+	// Start somewhere random, then count. Drawing fresh random bytes for
+	// every trial costs more than the hash (on nRF52 it empties the
+	// hardware RNG pool and then polls it), and the digests are no more
+	// predictable for it.
+	std::vector<uint8_t> candidate(size);
+	RNG.rand(candidate.data(), size);
 	rounds = 0;
-	stamp = random(size);
 	uint32_t since_check = 0;
 	while (true) {
-		if (always_valid || !be_less(target.data() + 1, sha256(workblock + stamp).data(), 32)) {
+		trial = prefix;
+		trial.update(candidate.data(), size);
+		trial.finalize(digest, sizeof(digest));
+		if (always_valid || !be_less(limit, digest, sizeof(digest))) {
+			stamp = Bytes(candidate.data(), size);
 			value = stamp_value(workblock, stamp);
 			return true;
 		}
-		stamp = random(size);
+		for (uint8_t i = 0; i < size && ++candidate[i] == 0; ++i) {}
 		++rounds;
 		if (++since_check >= STOP_CHECK_INTERVAL) {
 			since_check = 0;
