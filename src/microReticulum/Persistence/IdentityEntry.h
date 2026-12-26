@@ -31,11 +31,13 @@ namespace RNS { namespace Persistence {
 class IdentityEntry {
 public:
 	IdentityEntry() {}
-	IdentityEntry(double timestamp, const RNS::Bytes& packet_hash, const RNS::Bytes& public_key, const RNS::Bytes& app_data) :
+	IdentityEntry(double timestamp, const RNS::Bytes& packet_hash, const RNS::Bytes& public_key, const RNS::Bytes& app_data, double stamp_value = 0, double lr_cost = -1) :
 		_timestamp(timestamp),
 		_packet_hash(packet_hash),
 		_public_key(public_key),
-		_app_data(app_data)
+		_app_data(app_data),
+		_stamp_value(stamp_value),
+		_lr_cost(lr_cost)
 	{
 	}
 	inline explicit operator bool() const {
@@ -51,6 +53,11 @@ public:
 	RNS::Bytes _packet_hash;
 	RNS::Bytes _public_key;
 	RNS::Bytes _app_data;
+	// Value of the last-heard announce stamp for this destination,
+	// and the link request stamp cost announced by it. A negative
+	// link cost means no cost was announced.
+	double _stamp_value = 0;
+	double _lr_cost = -1;
 public:
 #ifndef NDEBUG
 	inline std::string debugString() const {

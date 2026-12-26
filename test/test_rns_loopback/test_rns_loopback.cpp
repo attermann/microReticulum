@@ -145,6 +145,10 @@ RNS::Interface out_interface(new OutInterface(in_interface));
 void testReticulum() {
 	HEAD("Running testReticulum...", RNS::LOG_TRACE);
 
+	// Lower stamp costs so the proof-of-work mining in this test is
+	// fast; emission and enforcement stay consistent
+	RNS::Transport::set_stamp_values(12.0, 12.0, 8.0, 8.0, 8.0);
+
 	HEAD("Registering Filesystem with OS...", RNS::LOG_TRACE);
     microStore::FileSystem filesystem{microStore::Adapters::UniversalFileSystem()};
 	filesystem.init();
@@ -212,6 +216,15 @@ void testReticulum() {
 	//destination.announce(RNS::bytesFromString("test"), true, nullptr, RNS::bytesFromString("test_tag"));
 	// test packet send
 	destination.announce(RNS::bytesFromString("test"));
+
+	// The first announce is queued for background stamp generation.
+	// Pump the Transport jobs loop and the stamp-mining tick until the
+	// announce is emitted (mining runs in stamp_tick, not in jobs()).
+	for (int i = 0; i < 1000 && OutInterface::last_announce.size() == 0; ++i) {
+		RNS::Transport::stamp_tick(0);
+		RNS::Transport::jobs();
+		RNS::Utilities::OS::sleep(0.01);
+	}
 	// 23.9% (+0.8%)
 
 	// The announce looped back above is for a local destination, so Transport

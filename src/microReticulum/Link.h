@@ -191,6 +191,16 @@ namespace RNS {
 		void prove_packet(const Packet& packet);
 		void validate_proof(const Packet& packet);
 		void identify(const Identity& identity);
+
+		// Link request stamping. Initiators defer key generation while
+		// the stamped X25519 key is mined; Transport calls these when
+		// the search completes, times out or is rejected.
+		void initiate();
+		bool set_stamped_keys(const Bytes& prv, const Bytes& pub);
+		void stamp_failed();
+		Bytes stamp_material() const;
+		double stamp_cost() const;
+		int8_t stamp_status() const;
 		const RequestReceipt request(const Bytes& path, const Bytes& data = {Bytes::NONE}, RequestReceipt::Callbacks::response response_callback = nullptr, RequestReceipt::Callbacks::failed failed_callback = nullptr, RequestReceipt::Callbacks::progress progress_callback = nullptr, double timeout = 0.0);
 		void update_mdu();
 		void rtt_packet(const Packet& packet);
