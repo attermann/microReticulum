@@ -269,6 +269,23 @@ DestinationEntry empty_destination_entry;
 	_packet_hash_store.set_max_recs(_hashlist_maxsize);
 	_discovery_pr_tags.max_size(_max_pr_tags);
 
+#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+	// Initialize the destination stamp store regardless of transport
+	// mode: leaf nodes announce too, and re-mining announce stamps
+	// after every boot is far more costly than persisting them.
+	// This has to come before the destinations created below, because a
+	// destination looks for its stamp once, when it is constructed.
+	if (Utilities::OS::get_filesystem()) {
+		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
+#if defined(ARDUINO)
+		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
+#endif
+		TRACE("Initializing destination stamp store...");
+		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
+			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+	}
+#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
+
 	try {
 		// Initialize time-based variables *after* time offset update
 		_jobs_last_run = OS::time();
@@ -388,21 +405,6 @@ DestinationEntry empty_destination_entry;
 	}
 
 	_jobs_running = false;
-
-#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
-	// Initialize the destination stamp store regardless of transport
-	// mode: leaf nodes announce too, and re-mining announce stamps
-	// after every boot is far more costly than persisting them
-	if (Utilities::OS::get_filesystem()) {
-		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
-#if defined(ARDUINO)
-		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
-#endif
-		TRACE("Initializing destination stamp store...");
-		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
-			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
-	}
-#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
 
 	// Start job loops
 	// CBA Threading
